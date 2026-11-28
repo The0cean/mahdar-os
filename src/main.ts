@@ -117,7 +117,18 @@ const store = {
   set: (k: string, v: string) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } },
 };
 
-marked.use({ renderer: { html: ({ text }) => esc(text) } }); // never render raw HTML from model output
+// Model output is rendered, never trusted: raw HTML shows as text, and links and images become
+// their text (a link would take the app's window away from Mahdar).
+marked.use({
+  renderer: {
+    html: ({ text }) => esc(text),
+    link({ href, tokens }) {
+      const inner = this.parser.parseInline(tokens);
+      return `<span class="md-link" title="${esc(href)}">${inner}</span>`;
+    },
+    image: ({ text }) => esc(text),
+  },
+});
 
 let toastTimer = 0;
 function toast(msg: string, isError = false) {
@@ -302,7 +313,7 @@ function renderThread() {
   renderBrainList();
   const draft = document.querySelector<HTMLTextAreaElement>("#b-follow")?.value ?? "";
   const pending = brainPending
-    ? `<div class="b-turn"><div class="b-q" dir="auto">${esc(brainPending)}</div><div class="placeholder"><span class="spin-dots">// searching your meetings, then asking ${esc(brainEngineName())}…</span></div></div>`
+    ? `<div class="b-turn"><div class="b-q" dir="auto">${esc(brainPending)}</div><div class="placeholder"><span class="spin-dots" id="b-stage">// ${esc(askStageText())}…</span></div></div>`
     : "";
   $("b-main").innerHTML = `<div class="inner">
     <div class="b-thread-head"><button class="hbtn" id="b-back">← ALL CONVERSATIONS</button>${brainThread !== null ? `<button class="hbtn danger" id="b-del-thread">DELETE</button>` : ""}</div>
@@ -326,7 +337,7 @@ function renderThread() {
     box.value = draft;
     box.disabled = brainAsking;
     ($("b-follow-go") as HTMLButtonElement).disabled = brainAsking;
-    box.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); brainAsk(true); } };
+    box.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); brainAsk(true); } };
     $("b-follow-go").onclick = () => brainAsk(true);
     if (!brainAsking) box.focus();
   }
@@ -337,6 +348,18 @@ async function openThread(thread: number) {
   brainThread = thread;
   renderThread();
 }
+/** What the question is waiting for: the search model's download, the local model starting, the writer. */
+let brainStage = "";
+function askStageText() {
+  if (brainStage === "writing") return `asking ${brainEngineName()}`;
+  if (brainStage) return brainStage;
+  return `searching your meetings, then asking ${brainEngineName()}`;
+}
+function showAskStage(p: Progress) {
+  brainStage = p.total && p.stage.startsWith("downloading") ? `${p.stage} · ${p.done} of ${p.total} MB` : p.stage;
+  const el = document.getElementById("b-stage");
+  if (el) el.textContent = `// ${askStageText()}…`;
+}
 /** Ask from the top box (a new conversation) or the follow-up box (the open one). */
 async function brainAsk(followUp: boolean) {
   const input = followUp ? document.querySelector<HTMLTextAreaElement>("#b-follow") : $<HTMLInputElement>("b-q");
@@ -346,6 +369,7 @@ async function brainAsk(followUp: boolean) {
   if (!followUp) { brainThread = null; brainRows = []; }
   brainAsking = true;
   brainPending = q;
+  brainStage = "";
   input!.value = "";
   const btn = $<HTMLButtonElement>("b-ask");
   btn.disabled = true;
@@ -663,6 +687,7 @@ async function startRecording() {
   try { recId = await invoke<string>("start_recording", { title, stealth: quiet }); } catch (e) { return toast(String(e), true); }
   $<HTMLInputElement>("rec-title").value = title;
   recElapsed = 0;
+  recHealth = { paused: false, now: [], past: [] };
   setStealth(quiet, false);
   showPaused(false);
   refreshLibrary();
@@ -679,6 +704,12 @@ async function startRecording() {
     $("rec-laptop-level").style.width = `${Math.min(100, Math.sqrt(r.laptop_level) * 100)}%`;
     if (r.paused !== recPaused) showPaused(r.paused);
     $("rec-gaps").innerHTML = r.gaps.filter((g) => (g.kind ?? "lost") === "lost").map((g) => `⚠ ${gapText(g)} at ${ts(g.at_s)}. Recording continued.`).join("<br>");
+    recHealth = {
+      paused: r.paused,
+      now: r.laptop === "unavailable" && !r.paused ? ["the laptop's sound can't be recorded right now: microphone only (Mahdar keeps trying)"] : [],
+      past: r.gaps.filter((g) => (g.kind ?? "lost") === "lost").map((g) => `${gapText(g)} at ${ts(g.at_s)}; recording continued`),
+    };
+    if (stealth) renderQuiet();
   }, 120);
 }
 function showPaused(paused: boolean) {
@@ -686,16 +717,40 @@ function showPaused(paused: boolean) {
   $("rec-overlay").classList.toggle("paused", paused);
   recLabels();
 }
+/** How the recording is doing, for stealth's status line. */
+/** `now`: what's wrong at the moment; `past`: parts lost earlier (recording went on). */
+let recHealth: { paused: boolean; now: string[]; past: string[] } = { paused: false, now: [], past: [] };
+let quietShown = "";
+/** Stealth's status line, in a notes app's words: "Saved" while recording is fine, "Paused",
+ *  "Not syncing" when something is wrong now, "1 earlier issue" after a part was lost (hover
+ *  for what; click to show the recording). */
+function renderQuiet() {
+  const words = $<HTMLTextAreaElement>("rec-notes").value.split(/\s+/).filter(Boolean).length;
+  const count = words ? ` · ${words} word${words === 1 ? "" : "s"}` : "";
+  const { paused, now, past } = recHealth;
+  const issues = past.length ? ` · ${past.length} earlier issue${past.length === 1 ? "" : "s"}` : "";
+  const text = (paused ? "Paused" : now.length ? "Not syncing · check" : "Saved") + issues + count;
+  if (text === quietShown) return;
+  quietShown = text;
+  const el = $("rec-quiet");
+  el.textContent = text;
+  el.classList.toggle("warn", now.length + past.length > 0);
+  el.title = now.length + past.length ? [...now, ...past].join("\n") + "\n(click to show the recording)" : "";
+}
 /** The recording card's words, which stealth keeps neutral. */
 function recLabels() {
   const p = recPaused;
   $("rec-heading").textContent = p ? "❚❚ Paused · the microphone is off" : "● Recording";
   $("btn-pause").textContent = stealth ? (p ? "▶" : "‖") : p ? "▶ RESUME" : "❚❚ PAUSE";
   $("btn-pause").title = stealth ? (p ? "Resume" : "Pause") : "Pause: the microphone turns off until you resume";
-  $("btn-stop").textContent = stealth ? "DONE" : settings.auto_transcribe ? "STOP & TRANSCRIBE" : "STOP & SAVE";
+  $("btn-stop").textContent = stealth ? "Done" : settings.auto_transcribe ? "STOP & TRANSCRIBE" : "STOP & SAVE";
+  $("btn-stop").title = stealth ? "Stop recording" + (settings.auto_transcribe ? " and transcribe" : "") : "";
   $("btn-stealth").textContent = stealth ? "◐" : "◐ STEALTH";
   $("btn-stealth").title = stealth ? "Show the recording · Ctrl+Shift+H" : "Stealth: a plain notes page, nothing about recording on screen or on the taskbar · Ctrl+Shift+H";
-  $<HTMLTextAreaElement>("rec-notes").placeholder = stealth ? "" : "// type as you go: each new line gets the recording time";
+  $<HTMLTextAreaElement>("rec-notes").placeholder = stealth ? "Notes" : "// type as you go: each new line gets the recording time";
+  $<HTMLInputElement>("rec-title").placeholder = stealth ? "Untitled" : "// optional";
+  quietShown = "";
+  if (stealth) renderQuiet();
 }
 
 // ───────── stealth ─────────
@@ -2106,6 +2161,7 @@ async function init() {
   };
   $("btn-pause").onclick = togglePause;
   $("btn-stealth").onclick = () => { setStealth(!stealth); $("rec-notes").focus(); };
+  $("rec-quiet").onclick = () => { if (recHealth.now.length + recHealth.past.length) { setStealth(false); $("rec-notes").focus(); } };
   document.addEventListener("keydown", (e) => {
     if (e.ctrlKey && e.shiftKey && e.code === "KeyH" && !$("rec-overlay").classList.contains("hidden")) {
       e.preventDefault();
@@ -2182,7 +2238,7 @@ async function init() {
   };
   $("mon-filter").addEventListener("click", () => setTimeout(renderMonitor));
   $("b-ask").onclick = () => brainAsk(false);
-  $<HTMLInputElement>("b-q").onkeydown = (e) => { if (e.key === "Enter") brainAsk(false); };
+  $<HTMLInputElement>("b-q").onkeydown = (e) => { if (e.key === "Enter" && !e.isComposing) brainAsk(false); };
   initSplit();
   $("b-filter").oninput = renderBrainList;
   $("b-scope").onclick = () => setScope(null);
@@ -2233,6 +2289,7 @@ async function init() {
   await listen<Progress>("progress", (ev) => {
     progress.set(ev.payload.id, ev.payload);
     if (ev.payload.id === "brain-index") renderBrainStatus();
+    if (ev.payload.id === "brain-ask" && brainAsking) showAskStage(ev.payload);
     if (current?.id === ev.payload.id) renderTimeline();
     if ($("v-library").classList.contains("active")) renderLibrary();
   });

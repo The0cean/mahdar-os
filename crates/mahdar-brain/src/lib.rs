@@ -529,8 +529,12 @@ impl Brain {
         if thread.is_none() {
             c.execute("UPDATE asks SET thread = id WHERE id = ?1", [id])?;
         }
-        // Keep the last 200 questions.
-        c.execute("DELETE FROM asks WHERE id NOT IN (SELECT id FROM asks ORDER BY id DESC LIMIT 200)", [])?;
+        // Keep the conversations of the last 200 questions, whole: a follow-up never loses the
+        // question it follows.
+        c.execute(
+            "DELETE FROM asks WHERE COALESCE(thread, id) NOT IN (SELECT COALESCE(thread, id) FROM asks ORDER BY id DESC LIMIT 200)",
+            [],
+        )?;
         Ok(id)
     }
 
@@ -736,6 +740,23 @@ mod tests {
         assert_eq!(b.thread(other).unwrap().len(), 1);
         b.delete_thread(first).unwrap();
         assert_eq!(b.asks(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn old_conversations_go_whole() {
+        let b = Brain::open_in_memory().unwrap();
+        let kept = b.save_ask("first", "a", &[], "Local", "", None).unwrap();
+        let gone = b.save_ask("second", "a", &[], "Local", "", None).unwrap();
+        for i in 0..197 {
+            b.save_ask(&format!("q{i}"), "a", &[], "Local", "", None).unwrap();
+        }
+        // A follow-up keeps its whole conversation, however old the question it follows.
+        b.save_ask("and now?", "a", &[], "Local", "", Some(kept)).unwrap();
+        for i in 0..2 {
+            b.save_ask(&format!("later{i}"), "a", &[], "Local", "", None).unwrap();
+        }
+        assert_eq!(b.thread(kept).unwrap().iter().map(|r| r.question.as_str()).collect::<Vec<_>>(), ["first", "and now?"]);
+        assert!(b.thread(gone).unwrap().is_empty());
     }
 
     #[test]

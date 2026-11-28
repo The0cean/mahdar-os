@@ -69,7 +69,7 @@ a { color: var(--accent); cursor: pointer; }
 .b-ent .n { font-family: var(--mono); font-size: 10px; color: var(--text4); }
 .b-main { flex: 1; overflow-y: auto; padding: 22px 28px 60px; min-width: 0; }
 .b-main .inner { max-width: 820px; }
-.b-q { font-family: var(--mono); font-size: 12px; border-left: 2px solid var(--accent); padding-left: 10px; margin-bottom: 12px; unicode-bidi: plaintext; }
+.b-q { font-family: var(--mono); font-size: 12px; border-inline-start: 2px solid var(--accent); padding-inline-start: 10px; margin-bottom: 12px; unicode-bidi: plaintext; }
 .b-meta { font-family: var(--mono); font-size: 10px; color: var(--text4); margin-bottom: 14px; }
 .b-cite { color: var(--accent); cursor: pointer; font-family: var(--mono); font-size: 10px; border-bottom: 1px dotted var(--accent); white-space: nowrap; }
 .b-srcs { margin-top: 18px; border-top: 1px solid var(--border); padding-top: 10px; }
@@ -322,6 +322,7 @@ mark { background: var(--accent); color: #fff; padding: 0 2px; }
 .md { font-size: 13px; line-height: 1.7; color: var(--text2); unicode-bidi: plaintext; }
 .md h1, .md h2, .md h3 { font-family: var(--mono); font-size: 11px; text-transform: uppercase; letter-spacing: 1.5px; color: var(--text); margin: 16px 0 6px; padding-bottom: 4px; border-bottom: 1px solid var(--border); }
 .md h1:first-child, .md h2:first-child, .md h3:first-child { margin-top: 0; }
+.md .md-link { border-bottom: 1px dotted var(--text4); }
 .md p { margin: 6px 0; }
 .md ul, .md ol { padding-inline-start: 18px; margin: 6px 0; }
 .md li { margin: 2px 0; }
@@ -422,12 +423,25 @@ mark { background: var(--accent); color: #fff; padding: 0 2px; }
 .rec-actions .go-btn { flex: 1; }
 #rec-overlay.paused .rec-card .heading { color: var(--text4); animation: none; }
 #rec-overlay.paused .rec-time { opacity: .45; }
-/* Stealth: a plain notes page, nothing about recording. */
-#rec-overlay.stealth .rec-only { display: none; }
-#rec-overlay.stealth { background: var(--bg); backdrop-filter: none; }
-#rec-overlay.stealth .rec-card { width: min(760px, calc(100vw - 32px)); box-shadow: none; border-color: var(--border); }
-#rec-overlay.stealth #rec-notes { height: 52vh; resize: none; }
-#rec-overlay.stealth .rec-actions .hbtn { padding: 0 12px; }
+/* Stealth: a plain notes page filling the window, nothing about recording. Only the status at
+   the bottom left tells you how the recording is doing, in a notes app's words. */
+.stealth-only { display: none; }
+#rec-overlay.stealth .stealth-only { display: block; }
+#rec-overlay.stealth .rec-only, #rec-overlay.stealth .field label { display: none; }
+#rec-overlay.stealth { background: var(--bg); backdrop-filter: none; place-items: stretch center; }
+#rec-overlay.stealth .rec-card { width: min(820px, 100vw); height: 100vh; display: flex; flex-direction: column; padding: 48px 56px 14px; border: none; box-shadow: none; }
+#rec-overlay.stealth .field { margin: 0; }
+#rec-overlay.stealth .field:has(#rec-notes) { flex: 1; min-height: 0; display: flex; }
+#rec-overlay.stealth #rec-title { font-family: var(--sans); font-size: 26px; font-weight: 600; letter-spacing: -0.3px; border: none; background: none; padding: 0 0 14px; color: var(--text); }
+#rec-overlay.stealth #rec-notes { flex: 1; height: auto; resize: none; border: none; background: none; padding: 4px 0; font-family: var(--sans); font-size: 15px; line-height: 1.75; color: var(--text); }
+#rec-overlay.stealth #rec-title::placeholder, #rec-overlay.stealth #rec-notes::placeholder { color: var(--text5, var(--text4)); }
+#rec-overlay.stealth .rec-actions { align-items: center; gap: 6px; border-top: 1px solid var(--border); padding-top: 10px; }
+#rec-overlay.stealth .rec-actions .hbtn { height: 28px; padding: 0 10px; font-size: 11px; color: var(--text4); border-color: transparent; }
+#rec-overlay.stealth .rec-actions .hbtn:hover { color: var(--text2); border-color: var(--border); }
+#rec-overlay.stealth .rec-actions .go-btn { flex: 0 0 auto; width: auto; height: 28px; padding: 0 16px; font-size: 11px; font-weight: 500; letter-spacing: .5px; background: none; color: var(--text3); border: 1px solid var(--border); }
+#rec-overlay.stealth .rec-actions .go-btn:hover { color: var(--text); border-color: var(--text4); background: none; }
+.quiet-status { flex: 1; min-width: 0; font-family: var(--sans); font-size: 12px; color: var(--text4); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.quiet-status.warn { color: var(--orange); cursor: help; }
 .t-empty .go-btn { display: block; width: auto; margin: 14px auto 8px; padding: 10px 32px; }
 .t-empty .t-hint { display: block; }
 #rec-gaps:empty { display: none; }

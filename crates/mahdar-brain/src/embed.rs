@@ -1,9 +1,9 @@
 //! Local sentence embeddings (meaning search). Runs on the CPU with ONNX Runtime; nothing
 //! leaves the machine.
 //!
-//! Model: Google's EmbeddingGemma-300m, 4-bit (onnx-community's ONNX export, 197 MB). Trained
+//! Model: Google's EmbeddingGemma-300m, 4-bit (onnx-community's ONNX export, 219 MB with its tokenizer). Trained
 //! on 100+ languages, Arabic and English in one vector space, 768 dimensions. It replaced
-//! multilingual-e5-base int8 (278 MB): better on multilingual retrieval benchmarks at a smaller
+//! multilingual-e5-base int8 (295 MB): better on multilingual retrieval benchmarks at a smaller
 //! download. The 4-bit build quantizes weights only, so a passage gets the same vector whatever
 //! it is batched with (the int8 build quantizes activations per batch, which would make queries
 //! and passages drift apart).
