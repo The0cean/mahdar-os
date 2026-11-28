@@ -27,6 +27,25 @@ pub struct BrainState {
     db: Mutex<Option<Arc<Brain>>>,
     embedder: Mutex<Option<embed::Embedder>>,
     busy: AtomicBool,
+    /// Questions from the phone: ticket → how it went (the last few).
+    tickets: Mutex<(u64, std::collections::BTreeMap<u64, Ticket>)>,
+}
+
+#[derive(Clone)]
+enum Ticket {
+    Running,
+    Done(AskRow),
+    Failed(String),
+}
+
+/// A phone question as the phone polls it.
+#[derive(Serialize)]
+pub struct TicketView {
+    /// "running" | "done" | "failed" | "unknown"
+    pub state: &'static str,
+    pub stage: Option<String>,
+    pub row: Option<AskRow>,
+    pub error: Option<String>,
 }
 
 impl BrainState {
@@ -73,6 +92,15 @@ fn ensure_model(app: &AppHandle, job: &str) -> anyhow::Result<()> {
         before += bytes;
     }
     log::info("brain", "search model ready");
+    for old in embed::OLD_MODEL_DIRS {
+        let dir = root.join(old);
+        if dir.is_dir() {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => log::info("brain", format!("removed the previous search model ({old})")),
+                Err(e) => log::warn("brain", format!("could not remove the previous search model {}: {e}", dir.display())),
+            }
+        }
+    }
     Ok(())
 }
 
@@ -138,12 +166,24 @@ fn index_meeting(app: &AppHandle, id: &str) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// Where each meeting stands in the Brain.
-fn meeting_state(m_hash: &str, idx: Option<&mahdar_brain::IndexedDoc>) -> &'static str {
+/// Give a meeting's passages vectors from the current search model (they were made by the
+/// model of an earlier version). Its tags are kept: the writer isn't asked again.
+fn refresh_meeting(app: &AppHandle, id: &str) -> anyhow::Result<()> {
+    let brain = db(app)?;
+    let todo = brain.stale_passages(id)?;
+    let texts: Vec<String> = todo.iter().map(|(_, t)| t.clone()).collect();
+    let vectors = with_embedder(app, INDEX_JOB, |e| e.passages(&texts))?;
+    brain.set_embeddings(&todo.iter().map(|(id, _)| *id).zip(vectors).collect::<Vec<_>>())?;
+    Ok(())
+}
+
+/// Where each meeting stands in the Brain. `stale`: its search vectors are from an earlier model.
+fn meeting_state(m_hash: &str, idx: Option<&mahdar_brain::IndexedDoc>, stale: bool) -> &'static str {
     match idx {
         None => "not_indexed",
         Some(d) if d.transcript_hash != m_hash => "out_of_date",
         Some(d) if !d.tagged => "untagged",
+        Some(_) if stale => "refresh",
         Some(_) => "indexed",
     }
 }
@@ -154,11 +194,14 @@ pub struct BrainStatus {
     pub indexed: usize,
     pub out_of_date: usize,
     pub untagged: usize,
+    /// Indexed and tagged, but searched by meaning with an earlier model's vectors: updating
+    /// them is local and quick (no writer).
+    pub refresh: usize,
     pub busy: bool,
     pub model_present: bool,
     pub model: String,
     pub model_mb: u64,
-    /// meeting id → "indexed" | "untagged" | "out_of_date" | "not_indexed" (ready meetings only)
+    /// meeting id → "indexed" | "refresh" | "untagged" | "out_of_date" | "not_indexed" (ready meetings only)
     pub states: HashMap<String, String>,
 }
 
@@ -175,16 +218,18 @@ pub fn status(app: &AppHandle) -> anyhow::Result<BrainStatus> {
         .collect();
     brain.sync_titles(&ready.iter().map(|m| (m.id.clone(), m.title.clone())).collect::<Vec<_>>())?;
     let idx: HashMap<String, mahdar_brain::IndexedDoc> = brain.indexed()?.into_iter().map(|d| (d.meeting_id.clone(), d)).collect();
+    let stale = brain.stale_docs()?;
     let mut states = HashMap::new();
     for m in &ready {
-        states.insert(m.id.clone(), meeting_state(&transcript_hash(m), idx.get(&m.id)).to_string());
+        states.insert(m.id.clone(), meeting_state(&transcript_hash(m), idx.get(&m.id), stale.contains(&m.id)).to_string());
     }
     let count = |s: &str| states.values().filter(|v| v.as_str() == s).count();
     Ok(BrainStatus {
         meetings: ready.len(),
-        indexed: count("indexed") + count("untagged"),
+        indexed: count("indexed") + count("untagged") + count("refresh"),
         out_of_date: count("out_of_date"),
         untagged: count("untagged"),
+        refresh: count("refresh"),
         busy: state.brain.busy.load(Ordering::SeqCst),
         model_present: embed::model_present(&models_root(app)),
         model: embed::MODEL_NAME.into(),
@@ -194,13 +239,20 @@ pub fn status(app: &AppHandle) -> anyhow::Result<BrainStatus> {
 }
 
 /// Index the given meetings, or every ready meeting that isn't indexed, is out of date or
-/// isn't tagged yet. Runs in the background; progress under [`INDEX_JOB`].
+/// isn't tagged yet, or whose search vectors are from an earlier model. Runs in the
+/// background; progress under [`INDEX_JOB`].
 pub fn start_index(app: &AppHandle, ids: Option<Vec<String>>) -> CmdResult<usize> {
     let st = status(app).map_err(err)?;
-    let targets: Vec<String> = match ids {
-        Some(ids) => ids.into_iter().filter(|id| st.states.contains_key(id)).collect(),
+    let targets: Vec<(String, bool)> = match ids {
+        Some(ids) => ids.into_iter().filter(|id| st.states.contains_key(id)).collect::<Vec<_>>(),
         None => st.states.iter().filter(|(_, s)| s.as_str() != "indexed").map(|(id, _)| id.clone()).collect(),
-    };
+    }
+    .into_iter()
+    .map(|id| {
+        let refresh = st.states.get(&id).is_some_and(|s| s == "refresh");
+        (id, refresh)
+    })
+    .collect();
     if targets.is_empty() {
         return Err("nothing to index: every transcribed meeting is already in the Brain".into());
     }
@@ -214,10 +266,12 @@ pub fn start_index(app: &AppHandle, ids: Option<Vec<String>>) -> CmdResult<usize
     std::thread::spawn(move || {
         let state = app.state::<AppState>();
         let (mut ok, mut failed) = (0, 0);
-        for (i, id) in targets.iter().enumerate() {
+        for (i, (id, refresh)) in targets.iter().enumerate() {
             let title = state.store.load_meeting(id).map(|m| m.title).unwrap_or_default();
-            report(&app, Progress { id: INDEX_JOB.into(), stage: format!("indexing “{title}”"), done: i, total: n });
-            match index_meeting(&app, id) {
+            let stage = if *refresh { format!("updating search for “{title}”") } else { format!("indexing “{title}”") };
+            report(&app, Progress { id: INDEX_JOB.into(), stage, done: i, total: n });
+            let res = if *refresh { refresh_meeting(&app, id) } else { index_meeting(&app, id).map(|_| ()) };
+            match res {
                 Ok(_) => ok += 1,
                 Err(e) => {
                     failed += 1;
@@ -253,11 +307,19 @@ const HISTORY: usize = 6;
 
 /// Answer a question from the best excerpts across all indexed meetings (blocking). With a
 /// thread, earlier questions and answers go along, so follow-ups like "what do you think?" work.
-pub fn ask(app: &AppHandle, b: &AskBody) -> CmdResult<AskRow> {
+/// Progress shows under `job`.
+pub fn ask(app: &AppHandle, b: &AskBody, job: &str) -> CmdResult<AskRow> {
+    let res = ask_inner(app, b, job);
+    clear_progress(app, job);
+    res
+}
+
+fn ask_inner(app: &AppHandle, b: &AskBody, job: &str) -> CmdResult<AskRow> {
     let q = b.question.trim();
     if q.is_empty() {
         return Err("type a question".into());
     }
+    report(app, Progress { id: job.into(), stage: "searching your meetings".into(), done: 0, total: 0 });
     let brain = db(app).map_err(err)?;
     if brain.indexed().map_err(err)?.is_empty() {
         return Err("nothing is indexed yet: press INDEX ALL in Brain first".into());
@@ -279,17 +341,39 @@ pub fn ask(app: &AppHandle, b: &AskBody) -> CmdResult<AskRow> {
         Some((prev, _)) => format!("{prev}\n{q}"),
         None => q.to_string(),
     };
-    let qv = with_embedder(app, ASK_JOB, |e| e.query(&search_q)).map_err(err)?;
+    // Without the search model (offline before its first download, or it won't load) the
+    // question still gets an answer from keyword search.
+    let qv = match with_embedder(app, job, |e| e.query(&search_q)) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            log::warn("brain", format!("meaning search unavailable, using keywords only: {e:#}"));
+            None
+        }
+    };
     let filter = Filter { entity: b.entity.clone().filter(|s| !s.is_empty()), from: b.from.clone(), to: b.to.clone() };
-    let hits = brain.search(&search_q, Some(&qv), &filter, TOP_K).map_err(err)?;
+    let hits = brain.search(&search_q, qv.as_deref(), &filter, TOP_K).map_err(err)?;
     if hits.is_empty() {
-        return Err("no indexed meeting matches that filter".into());
+        return Err(if filter.entity.is_some() || filter.from.is_some() || filter.to.is_some() {
+            "no indexed meeting matches that filter".into()
+        } else {
+            "nothing in your meetings matches that: try other words".into()
+        });
     }
     let meetings = hits.iter().map(|h| &h.doc_id).collect::<std::collections::HashSet<_>>().len();
-    let what = format!("Brain question over {} excerpts from {meetings} meeting{}", hits.len(), if meetings == 1 { "" } else { "s" });
+    let what = format!(
+        "Brain question over {} excerpts from {meetings} meeting{}{}",
+        hits.len(),
+        if meetings == 1 { "" } else { "s" },
+        if qv.is_none() { " (keywords only)" } else { "" }
+    );
     let engine = app.state::<crate::AppState>().store.load_settings().brain_engine();
-    let (reply, provider) = crate::write_with(app, &engine, ASK_JOB, &what, &ask::prompt(q, &hits, &history), false)?;
-    let (answer, cites) = ask::cite(&reply, &hits);
+    let today = chrono::Local::now().format("%Y-%m-%d (%A)").to_string();
+    let (reply, provider) = crate::write_with(app, &engine, job, &what, &ask::prompt(q, &hits, &history, &today), false)?;
+    if reply.trim().is_empty() {
+        log::warn("brain", format!("{provider} returned an empty answer"));
+        return Err(format!("{provider} returned an empty answer: ask again"));
+    }
+    let (answer, cites) = ask::cite(reply.trim(), &hits);
     let scope = match &filter.entity {
         Some(k) => brain.entity_page(k).ok().flatten().map(|p| p.entity.name).unwrap_or_default(),
         None => String::new(),
@@ -299,12 +383,58 @@ pub fn ask(app: &AppHandle, b: &AskBody) -> CmdResult<AskRow> {
     Ok(AskRow { id, question: q.into(), answer, citations: cites, provider, scope, created: chrono::Local::now().to_rfc3339(), thread })
 }
 
+/// Start a phone question in the background; the phone polls [`ask_result`] with the ticket.
+/// Each question has its own progress key, so two at once (phone and laptop) don't mix.
+pub fn start_ask(app: &AppHandle, b: AskBody) -> u64 {
+    let state = app.state::<AppState>();
+    let t = {
+        let mut g = state.brain.tickets.lock().unwrap();
+        g.0 += 1;
+        let t = g.0;
+        g.1.insert(t, Ticket::Running);
+        while g.1.len() > 20 {
+            g.1.pop_first();
+        }
+        t
+    };
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let job = format!("{ASK_JOB}:{t}");
+        let done = match ask(&app, &b, &job) {
+            Ok(row) => Ticket::Done(row),
+            Err(e) => Ticket::Failed(e),
+        };
+        app.state::<AppState>().brain.tickets.lock().unwrap().1.insert(t, done);
+    });
+    t
+}
+
+pub fn ask_result(app: &AppHandle, t: u64) -> TicketView {
+    let state = app.state::<AppState>();
+    let ticket = state.brain.tickets.lock().unwrap().1.get(&t).cloned();
+    let view = |state, stage, row, error| TicketView { state, stage, row, error };
+    match ticket {
+        None => view("unknown", None, None, Some("that question is no longer known: Mahdar may have restarted".into())),
+        Some(Ticket::Running) => {
+            let stage = state.progress.lock().unwrap().get(&format!("{ASK_JOB}:{t}")).map(|p| p.stage.clone());
+            view("running", stage, None, None)
+        }
+        Some(Ticket::Done(row)) => view("done", None, Some(row), None),
+        Some(Ticket::Failed(e)) => view("failed", None, None, Some(e)),
+    }
+}
+
 pub fn entities(app: &AppHandle) -> CmdResult<Vec<EntityRow>> {
     db(app).and_then(|b| b.entities()).map_err(err)
 }
 
 pub fn entity(app: &AppHandle, key: &str) -> CmdResult<EntityPage> {
     db(app).and_then(|b| b.entity_page(key)).map_err(err)?.ok_or_else(|| "not found".to_string())
+}
+
+/// A conversation's questions and answers, oldest first.
+pub fn thread(app: &AppHandle, thread: i64) -> CmdResult<Vec<AskRow>> {
+    db(app).and_then(|b| b.thread(thread)).map_err(err)
 }
 
 pub fn asks(app: &AppHandle) -> CmdResult<Vec<AskRow>> {
@@ -344,12 +474,12 @@ pub fn brain_entity(app: AppHandle, key: String) -> CmdResult<EntityPage> {
 
 #[tauri::command]
 pub async fn brain_ask(app: AppHandle, question: String, entity: Option<String>, thread: Option<i64>) -> CmdResult<AskRow> {
-    tauri::async_runtime::spawn_blocking(move || ask(&app, &AskBody { question, entity, thread, ..Default::default() })).await.map_err(err)?
+    tauri::async_runtime::spawn_blocking(move || ask(&app, &AskBody { question, entity, thread, ..Default::default() }, ASK_JOB)).await.map_err(err)?
 }
 
 #[tauri::command]
 pub fn brain_thread(app: AppHandle, thread: i64) -> CmdResult<Vec<AskRow>> {
-    db(&app).and_then(|b| b.thread(thread)).map_err(err)
+    self::thread(&app, thread)
 }
 
 #[tauri::command]

@@ -66,8 +66,9 @@ pub fn start(app: AppHandle, port: u16, token: String) -> tauri::async_runtime::
             .route("/api/brain/index", post(brain_index))
             .route("/api/brain/entities", get(brain_entities))
             .route("/api/brain/entity", get(brain_entity))
-            .route("/api/brain/ask", post(brain_ask))
+            .route("/api/brain/ask", post(brain_ask).get(brain_ask_result))
             .route("/api/brain/asks", get(brain_asks))
+            .route("/api/brain/thread", get(brain_thread))
             .route("/api/log", post(phone_log))
             .route("/api/settings", get(get_settings).post(set_settings))
             .route("/api/meetings/{id}/generate", post(generate))
@@ -204,6 +205,9 @@ async fn meeting(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<ma
 }
 
 async fn delete(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<bool> {
+    if state(&ctx).recorder.lock().unwrap().as_ref().is_some_and(|(_, rid)| *rid == id) {
+        return Err(bad("this meeting is still recording: stop it on the laptop first"));
+    }
     state(&ctx).store.delete_meeting(&id).map_err(bad)?;
     crate::brain::forget(&ctx.app, &id);
     let _ = ctx.app.emit("meeting-updated", id);
@@ -387,6 +391,13 @@ async fn get_settings(State(ctx): State<Ctx>) -> ApiResult<PhoneSettings> {
 async fn set_settings(State(ctx): State<Ctx>, Json(b): Json<PhoneSettings>) -> ApiResult<bool> {
     let st = state(&ctx);
     let mut s = st.store.load_settings();
+    // The phone chooses among writers; it can't send transcripts to a new server or put
+    // arbitrary text on a command line.
+    let laptop: Vec<&mahdar_core::summarize::Provider> = std::iter::once(&s.provider).chain(s.brain_provider.as_ref()).collect();
+    b.provider.check_from_phone(&laptop).map_err(bad)?;
+    if let Some(p) = &b.brain_provider {
+        p.check_from_phone(&laptop).map_err(bad)?;
+    }
     s.provider = b.provider;
     s.output_language = b.output_language;
     s.language = b.language;
@@ -663,10 +674,31 @@ async fn brain_entity(State(ctx): State<Ctx>, Query(q): Query<KeyQuery>) -> ApiR
     crate::brain::entity(&ctx.app, &q.key).map(Json).map_err(bad)
 }
 
-/// Starts the question in the background; the phone polls /api/progress ("brain-ask"), then /api/brain/asks.
-async fn brain_ask(State(ctx): State<Ctx>, Json(b): Json<crate::brain::AskBody>) -> ApiResult<bool> {
-    crate::spawn_job(&ctx.app, crate::brain::ASK_JOB, move |app| crate::brain::ask(app, &b).map(|_| ()));
-    Ok(Json(true))
+/// Starts the question in the background and returns its ticket; the phone polls
+/// GET /api/brain/ask?ticket=… until it's done or failed.
+async fn brain_ask(State(ctx): State<Ctx>, Json(b): Json<crate::brain::AskBody>) -> ApiResult<u64> {
+    if b.question.trim().is_empty() {
+        return Err(bad("type a question"));
+    }
+    Ok(Json(crate::brain::start_ask(&ctx.app, b)))
+}
+
+#[derive(Deserialize)]
+struct TicketQuery {
+    ticket: u64,
+}
+
+async fn brain_ask_result(State(ctx): State<Ctx>, Query(q): Query<TicketQuery>) -> ApiResult<crate::brain::TicketView> {
+    Ok(Json(crate::brain::ask_result(&ctx.app, q.ticket)))
+}
+
+#[derive(Deserialize)]
+struct ThreadQuery {
+    thread: i64,
+}
+
+async fn brain_thread(State(ctx): State<Ctx>, Query(q): Query<ThreadQuery>) -> ApiResult<Vec<mahdar_brain::AskRow>> {
+    crate::brain::thread(&ctx.app, q.thread).map(Json).map_err(bad)
 }
 
 async fn brain_asks(State(ctx): State<Ctx>) -> ApiResult<Vec<mahdar_brain::AskRow>> {

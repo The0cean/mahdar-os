@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS meetings_indexed (
 );
 CREATE TABLE IF NOT EXISTS passages (
   id INTEGER PRIMARY KEY, meeting_id TEXT NOT NULL, start_s REAL NOT NULL, end_s REAL NOT NULL,
-  speaker TEXT, text TEXT NOT NULL, embedding BLOB
+  speaker TEXT, text TEXT NOT NULL, embedding BLOB, embed_model TEXT
 );
 CREATE INDEX IF NOT EXISTS passages_meeting ON passages(meeting_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS passages_fts USING fts5(text, passage_id UNINDEXED, tokenize = 'unicode61 remove_diacritics 2');
@@ -58,6 +58,11 @@ fn migrate(c: &Connection) -> Result<()> {
     let has_thread = c.prepare("SELECT thread FROM asks LIMIT 0").is_ok();
     if !has_thread {
         c.execute_batch("ALTER TABLE asks ADD COLUMN thread INTEGER; UPDATE asks SET thread = id;")?;
+    }
+    let has_model = c.prepare("SELECT embed_model FROM passages LIMIT 0").is_ok();
+    if !has_model {
+        c.execute_batch("ALTER TABLE passages ADD COLUMN embed_model TEXT;")?;
+        c.execute("UPDATE passages SET embed_model = ?1 WHERE embedding IS NOT NULL", [embed::LEGACY_MODEL_ID])?;
     }
     Ok(())
 }
@@ -218,10 +223,10 @@ impl Brain {
         let tx = c.transaction()?;
         remove_rows(&tx, &doc.id)?;
         {
-            let mut ins = tx.prepare("INSERT INTO passages (meeting_id, start_s, end_s, speaker, text, embedding) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
+            let mut ins = tx.prepare("INSERT INTO passages (meeting_id, start_s, end_s, speaker, text, embedding, embed_model) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?;
             let mut fts = tx.prepare("INSERT INTO passages_fts (text, passage_id) VALUES (?1, ?2)")?;
             for (p, e) in passages.iter().zip(embeddings) {
-                ins.execute(params![doc.id, p.start_s, p.end_s, p.speaker, p.text, embed::to_blob(e)])?;
+                ins.execute(params![doc.id, p.start_s, p.end_s, p.speaker, p.text, embed::to_blob(e), embed::MODEL_ID])?;
                 let id = tx.last_insert_rowid();
                 fts.execute(params![text::index_text(&p.text), id])?;
             }
@@ -230,6 +235,37 @@ impl Brain {
             "INSERT OR REPLACE INTO meetings_indexed (meeting_id, title, created, transcript_hash, indexed_at, tagged, tag_error) VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL)",
             params![doc.id, doc.title, doc.created, doc.hash, now()],
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Documents with passages whose vectors another embedding model made (an earlier version
+    /// of Mahdar). Meaning search skips those passages until [`Brain::set_embeddings`].
+    pub fn stale_docs(&self) -> Result<HashSet<String>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare("SELECT DISTINCT meeting_id FROM passages WHERE embed_model IS NOT ?1")?;
+        let rows = st.query_map([embed::MODEL_ID], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A document's passages that need a vector from the current model: (passage id, text).
+    pub fn stale_passages(&self, doc_id: &str) -> Result<Vec<(i64, String)>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare("SELECT id, text FROM passages WHERE meeting_id = ?1 AND embed_model IS NOT ?2 ORDER BY id")?;
+        let rows = st.query_map(params![doc_id, embed::MODEL_ID], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Store vectors from the current model for existing passages. Tags are kept.
+    pub fn set_embeddings(&self, vectors: &[(i64, Vec<f32>)]) -> Result<()> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        {
+            let mut up = tx.prepare("UPDATE passages SET embedding = ?2, embed_model = ?3 WHERE id = ?1")?;
+            for (id, v) in vectors {
+                up.execute(params![id, embed::to_blob(v), embed::MODEL_ID])?;
+            }
+        }
         tx.commit()?;
         Ok(())
     }
@@ -446,9 +482,10 @@ impl Brain {
         // Meaning ranking (brute force: a few thousand passages)
         let mut vec_rank: Vec<i64> = Vec::new();
         if let Some(qv) = query_vec {
-            let mut st = c.prepare("SELECT id, meeting_id, embedding FROM passages WHERE embedding IS NOT NULL")?;
+            // Only vectors from the same model as the query's mean anything.
+            let mut st = c.prepare("SELECT id, meeting_id, embedding FROM passages WHERE embedding IS NOT NULL AND embed_model = ?1")?;
             let mut scored: Vec<(i64, f32)> = st
-                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?)))?
+                .query_map([embed::MODEL_ID], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?)))?
                 .filter_map(|r| r.ok())
                 .filter(|(_, mid, _)| scope.contains(mid))
                 .map(|(id, _, b)| (id, embed::dot(qv, &embed::from_blob(&b))))
@@ -492,8 +529,12 @@ impl Brain {
         if thread.is_none() {
             c.execute("UPDATE asks SET thread = id WHERE id = ?1", [id])?;
         }
-        // Keep the last 200 questions.
-        c.execute("DELETE FROM asks WHERE id NOT IN (SELECT id FROM asks ORDER BY id DESC LIMIT 200)", [])?;
+        // Keep the conversations of the last 200 questions, whole: a follow-up never loses the
+        // question it follows.
+        c.execute(
+            "DELETE FROM asks WHERE COALESCE(thread, id) NOT IN (SELECT COALESCE(thread, id) FROM asks ORDER BY id DESC LIMIT 200)",
+            [],
+        )?;
         Ok(id)
     }
 
@@ -607,6 +648,44 @@ mod tests {
     }
 
     #[test]
+    fn vectors_from_the_old_model_are_redone_without_losing_tags() {
+        // A brain.db from before passages recorded their embedding model.
+        let path = std::env::temp_dir().join(format!("mahdar-brain-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(&SCHEMA.replace(", embed_model TEXT", "")).unwrap();
+            c.execute(
+                "INSERT INTO meetings_indexed (meeting_id, title, created, transcript_hash, indexed_at, tagged) VALUES ('old', 'Old', '2026-09-01T10:00:00+03:00', 'h', 'x', 1)",
+                [],
+            )
+            .unwrap();
+            c.execute("INSERT INTO passages (id, meeting_id, start_s, end_s, text, embedding) VALUES (1, 'old', 0, 30, 'الميزانية', ?1)", [embed::to_blob(&[1.0, 0.0])]).unwrap();
+            c.execute("INSERT INTO passages_fts (text, passage_id) VALUES (?1, 1)", [text::index_text("الميزانية")]).unwrap();
+            c.execute("INSERT INTO entities (key, type, name) VALUES ('org:x', 'org', 'X')", []).unwrap();
+            c.execute("INSERT INTO mentions (entity_key, meeting_id, summary) VALUES ('org:x', 'old', 's')", []).unwrap();
+        }
+        let b = Brain::open(&path).unwrap();
+        b.index(&doc("new", "2026-10-01"), &[p(0.0, "budget")], &[vec![0.0, 1.0]]).unwrap();
+        assert_eq!(b.stale_docs().unwrap(), HashSet::from(["old".to_string()]));
+        // Keywords still find the old meeting; meaning search only sees the new model's vectors.
+        assert_eq!(b.search("الميزانية", None, &Filter::default(), 5).unwrap().len(), 1);
+        let hits = b.search("zzz", Some(&[1.0, 0.0]), &Filter::default(), 5).unwrap();
+        assert_eq!(hits.iter().map(|h| h.doc_id.as_str()).collect::<Vec<_>>(), ["new"]);
+
+        let todo = b.stale_passages("old").unwrap();
+        assert_eq!(todo, vec![(1, "الميزانية".to_string())]);
+        b.set_embeddings(&[(1, vec![1.0, 0.0])]).unwrap();
+        assert!(b.stale_docs().unwrap().is_empty());
+        assert_eq!(b.search("zzz", Some(&[1.0, 0.0]), &Filter::default(), 1).unwrap()[0].doc_id, "old");
+        // Tags survived.
+        assert!(b.indexed().unwrap().iter().find(|d| d.meeting_id == "old").unwrap().tagged);
+        assert_eq!(b.entities().unwrap().len(), 1);
+        drop(b);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn tags_merge_across_meetings_into_a_timeline() {
         let b = Brain::open_in_memory().unwrap();
         b.index(&doc("m1", "2026-09-01"), &[p(0.0, "x")], &[vec![1.0]]).unwrap();
@@ -661,6 +740,23 @@ mod tests {
         assert_eq!(b.thread(other).unwrap().len(), 1);
         b.delete_thread(first).unwrap();
         assert_eq!(b.asks(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn old_conversations_go_whole() {
+        let b = Brain::open_in_memory().unwrap();
+        let kept = b.save_ask("first", "a", &[], "Local", "", None).unwrap();
+        let gone = b.save_ask("second", "a", &[], "Local", "", None).unwrap();
+        for i in 0..197 {
+            b.save_ask(&format!("q{i}"), "a", &[], "Local", "", None).unwrap();
+        }
+        // A follow-up keeps its whole conversation, however old the question it follows.
+        b.save_ask("and now?", "a", &[], "Local", "", Some(kept)).unwrap();
+        for i in 0..2 {
+            b.save_ask(&format!("later{i}"), "a", &[], "Local", "", None).unwrap();
+        }
+        assert_eq!(b.thread(kept).unwrap().iter().map(|r| r.question.as_str()).collect::<Vec<_>>(), ["first", "and now?"]);
+        assert!(b.thread(gone).unwrap().is_empty());
     }
 
     #[test]

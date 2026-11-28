@@ -314,7 +314,7 @@ pub(crate) fn monitor(app: &AppHandle, lines: usize) -> Monitor {
             id: p.id.clone(),
             title: match p.id.as_str() {
                 brain::INDEX_JOB => "Brain · indexing".into(),
-                brain::ASK_JOB => "Brain · question".into(),
+                id if id == brain::ASK_JOB || id.starts_with(&format!("{}:", brain::ASK_JOB)) => "Brain · question".into(),
                 "brain-tag" => "Brain · tagging".into(),
                 id => match id.strip_suffix("#note") {
                     Some(mid) => state.store.load_meeting(mid).map(|m| format!("{} · note", m.title)).unwrap_or_else(|_| p.id.clone()),
@@ -1509,6 +1509,18 @@ fn native_dir(app: &AppHandle) -> PathBuf {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // First, so a second launch (a double-click on the shortcut, or the watchdog misreading
+        // a running app as crashed) exits before setup: there it would take this instance's
+        // live recording for a crashed one, recover it and delete the file still being written.
+        // It brings this window to the front instead.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            log::info("app", "Mahdar was started again; showing this window instead");
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())

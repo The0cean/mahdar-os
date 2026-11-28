@@ -452,6 +452,7 @@
         <div class="field"><label>Notes</label><textarea id="rec-notes" rows="7" dir="auto" spellcheck="false" placeholder="// type as you go: each new line gets the recording time"></textarea></div>
         <div id="rec-gaps" class="field-note warn rec-only"></div>
         <div class="rec-actions">
+          <span id="rec-quiet" class="quiet-status stealth-only"></span>
           <button id="btn-stealth" class="hbtn">◐ STEALTH</button>
           <button id="btn-pause" class="hbtn" title="Pause: the microphone turns off until you resume">❚❚ PAUSE</button>
           <button id="btn-stop" class="go-btn">STOP &amp; TRANSCRIBE</button>
@@ -500,7 +501,8 @@
     </div>
     <div id="export-menu" class="menu hidden">
       <div class="menu-sep">Transcript</div>
-      <button data-x="copy" data-need="text">COPY</button>
+      <button data-x="copy" data-need="text" title="&quot;[mm:ss] Speaker: text&quot; per line">COPY · TEXT</button>
+      <button data-x="copy-md" data-need="text" title="With the title, bold times and speakers: pastes well into Notion, Obsidian, GitHub or a chat">COPY · MARKDOWN</button>
       <button data-x="md" data-need="text">MARKDOWN · .md</button>
       <button data-x="word" data-need="text">WORD · .docx</button>
       <button data-x="pdf" data-need="text">PDF</button>

@@ -169,7 +169,18 @@ textarea { resize: none; line-height: 1.6; }
 .b-cite { color: var(--accent); font-family: var(--mono); font-size: 11px; border-bottom: 1px dotted var(--accent); padding: 2px 0; white-space: nowrap; }
 .b-tsrow { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; }
 .b-src { display: block; width: 100%; font-family: var(--mono); font-size: 12px; color: var(--text3); padding: 10px 0; border-bottom: 1px solid var(--border); text-align: start; }
-.b-q { font-family: var(--mono); font-size: 13px; border-left: 2px solid var(--accent); padding-left: 10px; margin-bottom: 8px; unicode-bidi: plaintext; }
+.b-q { font-family: var(--sans); font-size: 15px; font-weight: 600; border-inline-start: 2px solid var(--accent); padding-inline-start: 10px; margin-bottom: 8px; unicode-bidi: plaintext; }
+.b-turn { padding: 16px; border-bottom: 1px solid var(--border); }
+.b-turn .b-srcs { margin-top: 12px; }
+.b-turn .b-srcs summary { font-family: var(--mono); font-size: 10px; color: var(--text4); text-transform: uppercase; letter-spacing: 1.5px; padding: 6px 0; list-style: none; }
+.b-turn .b-srcs summary::-webkit-details-marker { display: none; }
+.b-turn .b-srcs summary::before { content: "▸ "; } .b-turn .b-srcs[open] summary::before { content: "▾ "; }
+.b-follow { display: flex; gap: 8px; padding: 12px 16px; position: sticky; bottom: var(--tabbar); background: var(--bg); border-top: 1px solid var(--border); }
+.b-follow textarea { flex: 1; min-width: 0; padding: 10px; }
+.b-follow .btn { width: 72px; flex: none; padding: 0; display: grid; place-items: center; }
+/* Typed questions in the text font: a monospace font can pull Arabic letters apart. */
+.b-ask textarea:not(:placeholder-shown), .b-follow textarea:not(:placeholder-shown) { font-family: var(--sans); }
+.b-thread-head { display: flex; justify-content: space-between; padding: 12px 16px 0; }
 /* monitor */
 .mon-row { display: flex; align-items: baseline; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--border); }
 .mon-row .k { font-family: var(--mono); font-size: 10px; color: var(--text4); text-transform: uppercase; letter-spacing: 1px; width: 92px; flex-shrink: 0; }
@@ -972,7 +983,9 @@ function renderMonitor() {
 }
 
 // ───── brain ─────
-let brainSt = null, brainEnts = [], brainScope = null, brainAsking = false, brainView = "home", brainKey = null, brainT = 0, brainAsksBefore = 0;
+let brainSt = null, brainEnts = [], brainScope = null, brainAsking = false, brainView = "home", brainKey = null, brainT = 0;
+// The open conversation (id of its first question), its turns oldest first, and a question being answered.
+let brainThread = null, brainRows = [], brainPending = "", brainStage = "", brainTicket = 0, brainAskT = 0;
 const KINDS = { person: "People", org: "Organisations", initiative: "Initiatives", topic: "Topics" };
 const shortT = (t) => (t.length > 22 ? t.slice(0, 21) + "…" : t);
 async function loadBrain() {
@@ -982,32 +995,22 @@ async function loadBrain() {
   } catch (e) { $("b-body").innerHTML = `<div class="empty">// ${esc(e.message)}</div>`; return; }
   renderBrainStatus();
   if (brainView === "home") renderBrainHome();
-  const busy = brainSt.busy || brainAsking;
-  if (view === "brain" && busy) brainT = setTimeout(brainTick, 2500);
+  if (view === "brain" && brainSt.busy) brainT = setTimeout(brainTick, 2500);
 }
 async function brainTick() {
   if (view !== "brain") return;
   try { progress = await api("/api/progress"); } catch {}
-  const p = progress["brain-ask"];
-  if (brainAsking && p && p.stage.startsWith("failed")) {
-    brainAsking = false; toast(p.stage.replace(/^failed: /, ""), true); renderBrainHome();
-  } else if (brainAsking && !p) {
-    const asks = await api("/api/brain/asks").catch(() => []);
-    brainAsking = false;
-    if (asks.length && asks[0].id > brainAsksBefore) renderAnswer(asks[0]); else renderBrainHome();
-  }
-  $("b-ask").disabled = brainAsking;
-  $("b-ask").textContent = brainAsking ? "…" : "ASK";
   await loadBrain();
 }
 function renderBrainStatus() {
   const s = brainSt; if (!s) return;
   if (settings) { const p = settings.brain_provider; $("b-engine").value = !p ? "same" : p.kind === "local" ? "local" : p.kind === "claude_api" ? `api:${p.model}` : "same"; }
   const p = progress["brain-index"];
-  const todo = s.meetings - s.indexed + s.out_of_date + s.untagged;
+  const todo = s.meetings - s.indexed + s.untagged + (s.refresh || 0);
   const parts = [`${s.indexed} of ${s.meetings} meetings indexed`];
   if (s.out_of_date) parts.push(`${s.out_of_date} out of date`);
   if (s.untagged) parts.push(`${s.untagged} not tagged`);
+  if (s.refresh) parts.push(`${s.refresh} need a search update`);
   $("b-status").textContent = "// " + (s.busy && p ? `${p.stage}${p.total ? ` · ${p.done + 1}/${p.total}` : ""}…` : parts.join(" · "));
   $("b-index").disabled = s.busy || todo <= 0;
   $("b-index").textContent = s.busy ? "INDEXING…" : todo > 0 ? `INDEX ALL (${todo})` : "ALL INDEXED";
@@ -1019,7 +1022,7 @@ async function brainIndex(ids) {
   if (view === "brain") loadBrain();
 }
 async function renderBrainHome() {
-  brainView = "home"; brainKey = null;
+  brainView = "home"; brainKey = null; brainThread = null; brainRows = [];
   const groups = Object.keys(KINDS).map((k) => {
     const g = brainEnts.filter((e) => e.kind === k);
     return g.length ? `<div class="b-group">${KINDS[k]}</div>` + g.map((e) => `<button class="b-ent" data-k="${esc(e.key)}"><span class="nm" dir="auto">${esc(e.name)}</span><span class="ct">${e.meetings}</span></button>`).join("") : "";
@@ -1027,10 +1030,17 @@ async function renderBrainHome() {
   let asks = [];
   try { asks = await api("/api/brain/asks"); } catch {}
   if (brainView !== "home" || view !== "brain") return;
-  $("b-body").innerHTML = (asks.length ? `<div class="b-group">Recent questions</div>` + asks.slice(0, 5).map((a) => `<button class="b-ent" data-a="${a.id}"><span class="nm" dir="auto" style="font-weight:400;font-family:var(--mono);font-size:13px">${esc(a.question)}</span></button>`).join("") : "")
+  // Newest first; one row per conversation, titled by its first question.
+  const threads = new Map();
+  for (const a of asks) threads.set(a.thread, [...(threads.get(a.thread) || []), a]);
+  const convs = [...threads.entries()].slice(0, 6).map(([t, list]) => {
+    const first = list[list.length - 1];
+    return `<button class="b-ent" data-a="${t}"><span class="nm" dir="auto" style="font-weight:400;font-family:var(--mono);font-size:13px">${esc(first.question)}</span>${list.length > 1 ? `<span class="ct">${list.length}</span>` : ""}</button>`;
+  });
+  $("b-body").innerHTML = (convs.length ? `<div class="b-group">Recent conversations</div>` + convs.join("") : "")
     + (groups || '<div class="empty">// people, organisations and topics appear here after indexing<br>// tap INDEX ALL (runs on your laptop)</div>');
   $("b-body").querySelectorAll("[data-k]").forEach((b) => (b.onclick = () => openEntity(b.dataset.k)));
-  $("b-body").querySelectorAll("[data-a]").forEach((b) => (b.onclick = () => { const a = asks.find((x) => x.id === Number(b.dataset.a)); if (a) renderAnswer(a); }));
+  $("b-body").querySelectorAll("[data-a]").forEach((b) => (b.onclick = () => openThread(Number(b.dataset.a))));
 }
 async function openEntity(key) {
   let p;
@@ -1049,32 +1059,78 @@ async function openEntity(key) {
   window.scrollTo(0, 0);
 }
 function wireBrainLinks() { $("b-body").querySelectorAll("[data-m]").forEach((el) => (el.onclick = () => openAt(el.dataset.m, Number(el.dataset.t || 0)))); }
-function renderAnswer(a) {
-  brainView = "answer";
+function turnHtml(a) {
   const byN = new Map(a.citations.map((c) => [c.n, c]));
   const body = md(a.answer).replace(/\[#(\d+)\]/g, (all, n) => { const c = byN.get(Number(n)); return c ? `<button class="b-cite" data-m="${esc(c.meeting_id)}" data-t="${c.start_s}">${esc(shortT(c.title))} · ${ts(c.start_s)}</button>` : ""; });
-  $("b-body").innerHTML = `<div class="section"><button class="chip" id="b-back">← ALL</button><div class="b-q" style="margin-top:14px" dir="auto">${esc(a.question)}</div>
+  return `<div class="b-turn"><div class="b-q" dir="auto">${esc(a.question)}</div>
     <div class="label" style="margin-bottom:10px">${esc(a.provider)}${a.scope ? " · only " + esc(a.scope) : ""} · ${when(a.created)}</div>
     <div class="md" dir="auto">${body}</div>
-    ${a.citations.length ? `<div class="label" style="margin:18px 0 4px">Sources</div>` + a.citations.map((c) => `<button class="b-src" data-m="${esc(c.meeting_id)}" data-t="${c.start_s}">${esc(c.title)} · ${ts(c.start_s)}${c.speaker ? " · " + esc(c.speaker) : ""}</button>`).join("") : ""}</div>`;
-  $("b-back").onclick = renderBrainHome;
-  wireBrainLinks();
-  window.scrollTo(0, 0);
+    ${a.citations.length ? `<details class="b-srcs"><summary>Sources · ${a.citations.length}</summary>` + a.citations.map((c) => `<button class="b-src" data-m="${esc(c.meeting_id)}" data-t="${c.start_s}">${esc(c.title)} · ${ts(c.start_s)}${c.speaker ? " · " + esc(c.speaker) : ""}</button>`).join("") + "</details>" : ""}</div>`;
 }
-async function brainAsk() {
-  const q = $("b-q").value.trim();
+const askStage = () => brainStage === "writing" || !brainStage ? `searching your meetings on the laptop, then asking ${settings ? providerLabel() : "the writer"}` : brainStage;
+/** The open conversation: every question and answer, then a box to follow up. */
+function renderThread(scrollEnd = true) {
+  brainView = "answer";
+  const draft = document.getElementById("b-follow")?.value ?? "";
+  const pending = brainPending ? `<div class="b-turn"><div class="b-q" dir="auto">${esc(brainPending)}</div><div class="label" id="b-stage">// ${esc(askStage())}…</div></div>` : "";
+  $("b-body").innerHTML = `<div class="b-thread-head"><button class="chip" id="b-back">← ALL</button></div>`
+    + brainRows.map(turnHtml).join("") + pending
+    + (brainThread !== null ? `<div class="b-follow"><textarea id="b-follow" rows="2" dir="auto" placeholder="// follow up: what do you think? who owns that?"></textarea><button class="btn" id="b-follow-go">${brainAsking ? "…" : "ASK"}</button></div>` : "");
+  $("b-back").onclick = () => { if (!brainAsking) brainPending = ""; renderBrainHome(); };
+  wireBrainLinks();
+  const box = document.getElementById("b-follow");
+  if (box) {
+    box.value = draft;
+    box.disabled = brainAsking; $("b-follow-go").disabled = brainAsking;
+    $("b-follow-go").onclick = () => brainAsk(true);
+  }
+  if (scrollEnd) window.scrollTo(0, document.body.scrollHeight); else window.scrollTo(0, 0);
+}
+async function openThread(t) {
+  try { brainRows = await api("/api/brain/thread?thread=" + t); } catch (e) { return toast(e.message, true); }
+  brainThread = t;
+  renderThread(false);
+}
+/** Ask from the top box (a new conversation) or the follow-up box (the open one). */
+async function brainAsk(followUp) {
+  const input = followUp ? document.getElementById("b-follow") : $("b-q");
+  const q = input?.value.trim() || "";
   if (!q || brainAsking) return;
-  try {
-    const before = await api("/api/brain/asks").catch(() => []);
-    brainAsksBefore = before.length ? before[0].id : 0;
-    await post("/api/brain/ask", { question: q, entity: brainScope });
-    brainAsking = true;
-    $("b-q").value = "";
-    $("b-ask").disabled = true; $("b-ask").textContent = "…";
-    brainView = "answer";
-    $("b-body").innerHTML = `<div class="section"><div class="b-q" dir="auto">${esc(q)}</div><div class="label">// searching your meetings on the laptop, then asking ${esc(settings ? providerLabel() : "the writer")}…</div></div>`;
-    clearTimeout(brainT); brainT = setTimeout(brainTick, 2500);
-  } catch (e) { toast(e.message, true); }
+  const thread = followUp ? brainThread : null;
+  let ticket;
+  try { ticket = await post("/api/brain/ask", { question: q, entity: brainScope, thread }); } catch (e) { return toast(e.message, true); }
+  if (!followUp) { brainThread = null; brainRows = []; }
+  brainAsking = true; brainPending = q; brainStage = ""; brainTicket = ticket;
+  input.value = "";
+  $("b-ask").disabled = true; $("b-ask").textContent = "…";
+  renderThread();
+  clearTimeout(brainAskT); brainAskT = setTimeout(askTick, 1500);
+}
+/** Follow the question on the laptop until it's answered or fails. */
+async function askTick() {
+  let r;
+  try { r = await api("/api/brain/ask?ticket=" + brainTicket); } catch { brainAskT = setTimeout(askTick, 3000); return; } // laptop unreachable for a moment
+  if (r.state === "running") {
+    brainStage = r.stage || "";
+    const el = document.getElementById("b-stage");
+    if (el) el.textContent = `// ${askStage()}…`;
+    brainAskT = setTimeout(askTick, 1500);
+    return;
+  }
+  const q = brainPending;
+  brainAsking = false; brainPending = "";
+  $("b-ask").disabled = false; $("b-ask").textContent = "ASK";
+  if (r.state === "done") {
+    brainThread = r.row.thread;
+    brainRows = await api("/api/brain/thread?thread=" + r.row.thread).catch(() => [...brainRows, r.row]);
+    if (view === "brain" && brainView === "answer") renderThread();
+    else toast("The Brain answered: it's in Recent conversations");
+  } else {
+    toast(r.error || "the question failed", true);
+    if (view !== "brain" || brainView !== "answer") return;
+    if (brainRows.length) { renderThread(); const box = document.getElementById("b-follow"); if (box) box.value = q; }
+    else { $("b-q").value = q; renderBrainHome(); }
+  }
 }
 
 // ───── theme (DARK / LIGHT button; follows the phone until pressed) ─────
@@ -1110,7 +1166,7 @@ $("b-engine").onchange = () => {
   saveQuick({ brain_provider: v === "same" ? null : v === "local" ? local : { kind: "claude_api", model: v.slice(4), effort } });
 };
 $("theme").onclick = toggleTheme;
-$("b-ask").onclick = brainAsk;
+$("b-ask").onclick = () => brainAsk(false);
 $("b-index").onclick = () => brainIndex(null);
 $("b-scope").onclick = () => { brainScope = null; renderBrainStatus(); };
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", renderThemeBtn);
