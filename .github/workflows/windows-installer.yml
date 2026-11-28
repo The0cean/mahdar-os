@@ -54,7 +54,24 @@ jobs:
             exit 1
           fi
 
-      - run: cargo test -p mahdar-core -p mahdar-brain
+      # The Brain's search model, so its tests run the real thing (cached between runs).
+      - uses: actions/cache@v4
+        with:
+          path: test-models
+          key: embeddinggemma-300m-q4
+      - name: Fetch the search model
+        shell: bash
+        run: |
+          d=test-models/embeddinggemma-300m-q4
+          mkdir -p $d
+          repo=https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX/resolve/main
+          for f in onnx/model_q4.onnx onnx/model_q4.onnx_data tokenizer.json config.json special_tokens_map.json tokenizer_config.json; do
+            [ -s "$d/$(basename $f)" ] || curl -fsSLo "$d/$(basename $f)" "$repo/$f"
+          done
+
+      - run: cargo test -p mahdar-core -p mahdar-brain -- --nocapture
+        env:
+          MAHDAR_TEST_MODELS: ${{ github.workspace }}/test-models
 
       - run: npm ci
 

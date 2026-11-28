@@ -49,7 +49,7 @@ interface UpdateInfo {
   last_check: string; error: string; waiting_for: string;
 }
 interface BrainStatus {
-  meetings: number; indexed: number; out_of_date: number; untagged: number; busy: boolean;
+  meetings: number; indexed: number; out_of_date: number; untagged: number; refresh: number; busy: boolean;
   model_present: boolean; model: string; model_mb: number; states: Record<string, string>;
 }
 interface EntityRow { key: string; kind: string; name: string; aliases: string[]; role: string; meetings: number; last: string }
@@ -192,9 +192,11 @@ function renderBrainStatus() {
   const parts = [`${s.indexed} of ${s.meetings} meetings indexed`];
   if (s.out_of_date) parts.push(`${s.out_of_date} out of date`);
   if (s.untagged) parts.push(`${s.untagged} not tagged`);
+  if (s.refresh) parts.push(`${s.refresh} need a search update for the new model`);
   if (!s.model_present) parts.push(`search model (${s.model_mb} MB) downloads on first index`);
   $("b-status-text").textContent = "// " + (s.busy && p ? `${p.stage}${p.total ? ` · ${p.done + 1} of ${p.total}` : ""}…` : parts.join(" · "));
-  const todo = s.meetings - s.indexed + s.out_of_date + s.untagged;
+  // not indexed + out of date (both outside `indexed`) + untagged + refresh (both inside it)
+  const todo = s.meetings - s.indexed + s.untagged + s.refresh;
   const btn = $<HTMLButtonElement>("b-index-all");
   btn.disabled = s.busy || todo <= 0;
   btn.textContent = s.busy ? "INDEXING…" : todo > 0 ? `INDEX ALL (${todo})` : "ALL INDEXED";
@@ -204,7 +206,7 @@ function renderBrainButton() {
   const st = brainStatus?.states[current!.id];
   b.classList.toggle("hidden", !st);
   b.disabled = !!brainStatus?.busy;
-  b.textContent = st === "indexed" ? "IN BRAIN ✓" : st === "out_of_date" ? "BRAIN: RE-INDEX" : st === "untagged" ? "BRAIN: RE-TAG" : "ADD TO BRAIN";
+  b.textContent = st === "indexed" ? "IN BRAIN ✓" : st === "refresh" ? "BRAIN: UPDATE SEARCH" : st === "out_of_date" ? "BRAIN: RE-INDEX" : st === "untagged" ? "BRAIN: RE-TAG" : "ADD TO BRAIN";
 }
 async function indexBrain(ids: string[] | null) {
   try {

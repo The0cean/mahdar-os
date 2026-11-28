@@ -1004,10 +1004,11 @@ function renderBrainStatus() {
   const s = brainSt; if (!s) return;
   if (settings) { const p = settings.brain_provider; $("b-engine").value = !p ? "same" : p.kind === "local" ? "local" : p.kind === "claude_api" ? `api:${p.model}` : "same"; }
   const p = progress["brain-index"];
-  const todo = s.meetings - s.indexed + s.out_of_date + s.untagged;
+  const todo = s.meetings - s.indexed + s.untagged + (s.refresh || 0);
   const parts = [`${s.indexed} of ${s.meetings} meetings indexed`];
   if (s.out_of_date) parts.push(`${s.out_of_date} out of date`);
   if (s.untagged) parts.push(`${s.untagged} not tagged`);
+  if (s.refresh) parts.push(`${s.refresh} need a search update`);
   $("b-status").textContent = "// " + (s.busy && p ? `${p.stage}${p.total ? ` · ${p.done + 1}/${p.total}` : ""}…` : parts.join(" · "));
   $("b-index").disabled = s.busy || todo <= 0;
   $("b-index").textContent = s.busy ? "INDEXING…" : todo > 0 ? `INDEX ALL (${todo})` : "ALL INDEXED";

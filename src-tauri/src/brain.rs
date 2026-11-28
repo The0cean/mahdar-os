@@ -73,6 +73,15 @@ fn ensure_model(app: &AppHandle, job: &str) -> anyhow::Result<()> {
         before += bytes;
     }
     log::info("brain", "search model ready");
+    for old in embed::OLD_MODEL_DIRS {
+        let dir = root.join(old);
+        if dir.is_dir() {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => log::info("brain", format!("removed the previous search model ({old})")),
+                Err(e) => log::warn("brain", format!("could not remove the previous search model {}: {e}", dir.display())),
+            }
+        }
+    }
     Ok(())
 }
 
@@ -138,12 +147,24 @@ fn index_meeting(app: &AppHandle, id: &str) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// Where each meeting stands in the Brain.
-fn meeting_state(m_hash: &str, idx: Option<&mahdar_brain::IndexedDoc>) -> &'static str {
+/// Give a meeting's passages vectors from the current search model (they were made by the
+/// model of an earlier version). Its tags are kept: the writer isn't asked again.
+fn refresh_meeting(app: &AppHandle, id: &str) -> anyhow::Result<()> {
+    let brain = db(app)?;
+    let todo = brain.stale_passages(id)?;
+    let texts: Vec<String> = todo.iter().map(|(_, t)| t.clone()).collect();
+    let vectors = with_embedder(app, INDEX_JOB, |e| e.passages(&texts))?;
+    brain.set_embeddings(&todo.iter().map(|(id, _)| *id).zip(vectors).collect::<Vec<_>>())?;
+    Ok(())
+}
+
+/// Where each meeting stands in the Brain. `stale`: its search vectors are from an earlier model.
+fn meeting_state(m_hash: &str, idx: Option<&mahdar_brain::IndexedDoc>, stale: bool) -> &'static str {
     match idx {
         None => "not_indexed",
         Some(d) if d.transcript_hash != m_hash => "out_of_date",
         Some(d) if !d.tagged => "untagged",
+        Some(_) if stale => "refresh",
         Some(_) => "indexed",
     }
 }
@@ -154,11 +175,14 @@ pub struct BrainStatus {
     pub indexed: usize,
     pub out_of_date: usize,
     pub untagged: usize,
+    /// Indexed and tagged, but searched by meaning with an earlier model's vectors: updating
+    /// them is local and quick (no writer).
+    pub refresh: usize,
     pub busy: bool,
     pub model_present: bool,
     pub model: String,
     pub model_mb: u64,
-    /// meeting id → "indexed" | "untagged" | "out_of_date" | "not_indexed" (ready meetings only)
+    /// meeting id → "indexed" | "refresh" | "untagged" | "out_of_date" | "not_indexed" (ready meetings only)
     pub states: HashMap<String, String>,
 }
 
@@ -175,16 +199,18 @@ pub fn status(app: &AppHandle) -> anyhow::Result<BrainStatus> {
         .collect();
     brain.sync_titles(&ready.iter().map(|m| (m.id.clone(), m.title.clone())).collect::<Vec<_>>())?;
     let idx: HashMap<String, mahdar_brain::IndexedDoc> = brain.indexed()?.into_iter().map(|d| (d.meeting_id.clone(), d)).collect();
+    let stale = brain.stale_docs()?;
     let mut states = HashMap::new();
     for m in &ready {
-        states.insert(m.id.clone(), meeting_state(&transcript_hash(m), idx.get(&m.id)).to_string());
+        states.insert(m.id.clone(), meeting_state(&transcript_hash(m), idx.get(&m.id), stale.contains(&m.id)).to_string());
     }
     let count = |s: &str| states.values().filter(|v| v.as_str() == s).count();
     Ok(BrainStatus {
         meetings: ready.len(),
-        indexed: count("indexed") + count("untagged"),
+        indexed: count("indexed") + count("untagged") + count("refresh"),
         out_of_date: count("out_of_date"),
         untagged: count("untagged"),
+        refresh: count("refresh"),
         busy: state.brain.busy.load(Ordering::SeqCst),
         model_present: embed::model_present(&models_root(app)),
         model: embed::MODEL_NAME.into(),
@@ -194,13 +220,20 @@ pub fn status(app: &AppHandle) -> anyhow::Result<BrainStatus> {
 }
 
 /// Index the given meetings, or every ready meeting that isn't indexed, is out of date or
-/// isn't tagged yet. Runs in the background; progress under [`INDEX_JOB`].
+/// isn't tagged yet, or whose search vectors are from an earlier model. Runs in the
+/// background; progress under [`INDEX_JOB`].
 pub fn start_index(app: &AppHandle, ids: Option<Vec<String>>) -> CmdResult<usize> {
     let st = status(app).map_err(err)?;
-    let targets: Vec<String> = match ids {
-        Some(ids) => ids.into_iter().filter(|id| st.states.contains_key(id)).collect(),
+    let targets: Vec<(String, bool)> = match ids {
+        Some(ids) => ids.into_iter().filter(|id| st.states.contains_key(id)).collect::<Vec<_>>(),
         None => st.states.iter().filter(|(_, s)| s.as_str() != "indexed").map(|(id, _)| id.clone()).collect(),
-    };
+    }
+    .into_iter()
+    .map(|id| {
+        let refresh = st.states.get(&id).is_some_and(|s| s == "refresh");
+        (id, refresh)
+    })
+    .collect();
     if targets.is_empty() {
         return Err("nothing to index: every transcribed meeting is already in the Brain".into());
     }
@@ -214,10 +247,12 @@ pub fn start_index(app: &AppHandle, ids: Option<Vec<String>>) -> CmdResult<usize
     std::thread::spawn(move || {
         let state = app.state::<AppState>();
         let (mut ok, mut failed) = (0, 0);
-        for (i, id) in targets.iter().enumerate() {
+        for (i, (id, refresh)) in targets.iter().enumerate() {
             let title = state.store.load_meeting(id).map(|m| m.title).unwrap_or_default();
-            report(&app, Progress { id: INDEX_JOB.into(), stage: format!("indexing “{title}”"), done: i, total: n });
-            match index_meeting(&app, id) {
+            let stage = if *refresh { format!("updating search for “{title}”") } else { format!("indexing “{title}”") };
+            report(&app, Progress { id: INDEX_JOB.into(), stage, done: i, total: n });
+            let res = if *refresh { refresh_meeting(&app, id) } else { index_meeting(&app, id).map(|_| ()) };
+            match res {
                 Ok(_) => ok += 1,
                 Err(e) => {
                     failed += 1;
