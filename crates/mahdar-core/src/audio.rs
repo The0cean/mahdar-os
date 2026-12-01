@@ -392,6 +392,102 @@ fn mix_in(mic: &mut [f32], pending: &mut Vec<f32>, slack: usize) {
     }
 }
 
+/// Notices the microphone hearing the laptop's speakers. While the other side of a call talks,
+/// the microphone's loudness then rises and falls with the laptop's, a moment later; with
+/// headphones it doesn't (the microphone hears only the room). Through speakers the call is
+/// recorded twice, a fraction of a second apart, which muddles the transcript.
+struct EchoMeter {
+    /// Samples in one frame (100 ms).
+    frame: usize,
+    /// Sums of squares (microphone, laptop) and samples in the frame being filled.
+    acc: (f64, f64, usize),
+    /// (microphone dB, laptop dB) per frame, oldest first, at most [`ECHO_WINDOW`].
+    frames: std::collections::VecDeque<(f32, f32)>,
+    heard: bool,
+}
+
+/// Frames looked at: the last minute.
+const ECHO_WINDOW: usize = 600;
+/// The laptop must have played for this many frames (10 s) before deciding.
+const ECHO_MIN_ACTIVE: usize = 100;
+/// A frame where the laptop plays something.
+const LAPTOP_ON_DB: f32 = -45.0;
+/// How closely the microphone must follow the laptop: correlation of their loudness.
+const ECHO_CORR: f64 = 0.6;
+/// The microphone hears the speakers up to this many frames late (and the two streams arrive
+/// up to [`LAPTOP_SLACK_S`] apart, either way).
+const ECHO_LAGS: i64 = 4;
+
+impl EchoMeter {
+    fn new(rate: usize) -> Self {
+        EchoMeter { frame: (rate / 10).max(1), acc: (0.0, 0.0, 0), frames: Default::default(), heard: false }
+    }
+
+    /// Start over (another output device: headphones plugged in).
+    fn reset(&mut self) {
+        self.acc = (0.0, 0.0, 0);
+        self.frames.clear();
+        self.heard = false;
+    }
+
+    /// The microphone's samples and the laptop's played at the same time; `laptop` may be
+    /// shorter (it sends nothing while silent). Returns true when echo is first heard.
+    fn feed(&mut self, mic: &[f32], laptop: &[f32]) -> bool {
+        let db = |sum: f64, n: usize| (10.0 * (sum / n as f64 + 1e-10).log10()) as f32;
+        for (i, m) in mic.iter().enumerate() {
+            let l = laptop.get(i).copied().unwrap_or(0.0);
+            self.acc.0 += (m * m) as f64;
+            self.acc.1 += (l * l) as f64;
+            self.acc.2 += 1;
+            if self.acc.2 == self.frame {
+                self.frames.push_back((db(self.acc.0, self.frame), db(self.acc.1, self.frame)));
+                if self.frames.len() > ECHO_WINDOW {
+                    self.frames.pop_front();
+                }
+                self.acc = (0.0, 0.0, 0);
+            }
+        }
+        if self.heard || !self.check() {
+            return false;
+        }
+        self.heard = true;
+        true
+    }
+
+    /// Whether, over the window, the microphone's loudness follows the laptop's while it plays.
+    fn check(&self) -> bool {
+        let f: Vec<(f32, f32)> = self.frames.iter().copied().collect();
+        let active: Vec<usize> = (0..f.len()).filter(|&i| f[i].1 > LAPTOP_ON_DB).collect();
+        if active.len() < ECHO_MIN_ACTIVE {
+            return false;
+        }
+        (-ECHO_LAGS..=ECHO_LAGS).any(|lag| {
+            let pairs: Vec<(f64, f64)> = active
+                .iter()
+                .filter_map(|&i| f.get(usize::try_from(i as i64 + lag).ok()?).map(|m| (m.0 as f64, f[i].1 as f64)))
+                .collect();
+            pairs.len() >= ECHO_MIN_ACTIVE && correlation(&pairs) > ECHO_CORR
+        })
+    }
+}
+
+/// Pearson correlation of (x, y) pairs; 0 when either doesn't vary.
+fn correlation(p: &[(f64, f64)]) -> f64 {
+    let n = p.len() as f64;
+    let (mx, my) = (p.iter().map(|q| q.0).sum::<f64>() / n, p.iter().map(|q| q.1).sum::<f64>() / n);
+    let (mut sxy, mut sxx, mut syy) = (0.0, 0.0, 0.0);
+    for (x, y) in p {
+        sxy += (x - mx) * (y - my);
+        sxx += (x - mx).powi(2);
+        syy += (y - my).powi(2);
+    }
+    if sxx < 1e-9 || syy < 1e-9 {
+        0.0
+    } else {
+        sxy / (sxx * syy).sqrt()
+    }
+}
+
 /// Whether the laptop's sound is being recorded too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -418,6 +514,7 @@ pub struct Recorder {
     laptop_level: Arc<Mutex<f32>>,
     /// [`Laptop`] as 0 / 1 / 2.
     laptop: Arc<std::sync::atomic::AtomicU8>,
+    echo: Arc<std::sync::atomic::AtomicBool>,
 }
 
 enum Cmd {
@@ -445,6 +542,8 @@ impl Recorder {
         let laptop_level = sys.level.clone();
         let laptop = Arc::new(std::sync::atomic::AtomicU8::new(Laptop::Off as u8));
         let laptop_w = laptop.clone();
+        let echo = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let echo_w = echo.clone();
         let spool = spool.to_path_buf();
 
         let thread = std::thread::spawn(move || -> Result<()> {
@@ -486,6 +585,7 @@ impl Recorder {
                 open_sys(&mut sys_stream, "");
             }
             let mut ticks = 0u64;
+            let mut echo_meter = EchoMeter::new(file.rate);
             let mut written = 0usize;
             let mut tracker = GapTracker::default();
             // Wall-clock time, so time spent asleep counts.
@@ -521,6 +621,11 @@ impl Recorder {
                     if let Some((_, rate, _)) = &sys_stream {
                         let rate = *rate as usize;
                         sys_pending.extend(if rate == file.rate { sys_got } else { resample_linear(&sys_got, rate, file.rate) });
+                        let n = samples.len().min(sys_pending.len());
+                        if echo_meter.feed(&samples, &sys_pending[..n]) {
+                            echo_w.store(true, Relaxed);
+                            crate::log::info("record", "the microphone hears the laptop's speakers: headphones would give a cleaner recording");
+                        }
                         mix_in(&mut samples, &mut sys_pending, (LAPTOP_SLACK_S * file.rate as f64) as usize);
                     }
                     file.push(&samples)?;
@@ -584,6 +689,10 @@ impl Recorder {
                     if failed || switched {
                         open_sys(&mut sys_stream, if failed { " after an error" } else { ", output changed" });
                     }
+                    if switched {
+                        echo_meter.reset();
+                        echo_w.store(false, Relaxed);
+                    }
                 }
                 match tracker.tick(wall_s, got_s, position_s, cap.failed.swap(false, Relaxed)) {
                     Tick::Ok => next_reopen = 0.0,
@@ -615,7 +724,12 @@ impl Recorder {
         });
 
         ready_rx.recv().map_err(|_| anyhow!("recorder thread died"))??;
-        Ok(Recorder { cmd_tx, thread, level, seconds, gaps, paused, laptop_level, laptop })
+        Ok(Recorder { cmd_tx, thread, level, seconds, gaps, paused, laptop_level, laptop, echo })
+    }
+
+    /// The microphone hears the laptop's speakers (see [`EchoMeter`]): headphones would help.
+    pub fn speakers_echo(&self) -> bool {
+        self.echo.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Pause (closes the microphone) or resume. Resuming leaves a pause marker in the recording.
@@ -703,6 +817,48 @@ mod tests {
         mix_in(&mut mic, &mut pending, 3);
         assert_eq!(mic, vec![0.0, 0.01]);
         assert_eq!(pending, vec![0.07, 0.08, 0.09]);
+    }
+
+    /// Speech-like test audio: noise whose loudness changes every 100 ms, silent a third of the time.
+    fn speechy(seconds: usize, rate: usize, seed: u64) -> Vec<f32> {
+        let mut x = seed;
+        let mut rnd = move || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((x >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        let mut out = Vec::with_capacity(seconds * rate);
+        for _ in 0..seconds * 10 {
+            let amp = if rnd() < -0.33 { 0.0 } else { 0.02 + 0.4 * rnd().abs() };
+            out.extend((0..rate / 10).map(|_| amp * rnd()));
+        }
+        out
+    }
+
+    /// Feed half a second at a time, as the recorder does.
+    fn heard(mic: &[f32], laptop: &[f32], rate: usize) -> bool {
+        let mut m = EchoMeter::new(rate);
+        let mut any = false;
+        for (a, b) in mic.chunks(rate / 2).zip(laptop.chunks(rate / 2)) {
+            any |= m.feed(a, b);
+        }
+        any && m.heard
+    }
+
+    #[test]
+    fn echo_from_the_speakers_is_noticed() {
+        let rate = 16_000;
+        let call = speechy(40, rate, 1);
+        // Speakers: the microphone hears the call 150 ms late, quieter, plus the room and the user.
+        let me = speechy(40, rate, 2);
+        let delay = rate * 15 / 100;
+        let speakers: Vec<f32> = (0..call.len()).map(|i| 0.3 * if i >= delay { call[i - delay] } else { 0.0 } + 0.05 * me[i]).collect();
+        assert!(heard(&speakers, &call, rate));
+        // Headphones: the microphone hears only the user.
+        assert!(!heard(&me, &call, rate));
+        // The laptop silent: nothing to decide.
+        assert!(!heard(&me, &[], rate));
+        // Too short to tell.
+        assert!(!heard(&speakers[..rate * 5], &call[..rate * 5], rate));
     }
 
     fn tmp(name: &str) -> std::path::PathBuf {

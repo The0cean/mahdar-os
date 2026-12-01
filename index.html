@@ -11,9 +11,10 @@
       <nav class="step-ind">
         <span class="step active" data-view="library">// 01 Library</span>
         <span class="step" data-view="meeting">// 02 Meeting</span>
-        <span class="step" data-view="brain">// 03 Brain</span>
-        <span class="step" data-view="monitor">// 04 Monitor</span>
-        <span class="step" data-view="settings">// 05 Settings</span>
+        <span class="step" data-view="todo" id="step-todo">// 03 To-do</span>
+        <span class="step" data-view="brain">// 04 Brain</span>
+        <span class="step" data-view="monitor">// 05 Monitor</span>
+        <span class="step" data-view="settings">// 06 Settings</span>
       </nav>
       <div class="controls">
         <button id="upd-tag" class="ctrl-btn upd-tag" hidden title="A new version of Mahdar is downloaded">UPDATE READY · RESTART</button>
@@ -54,6 +55,7 @@
                 <button id="btn-laptop" class="hbtn" title="Also record what the laptop plays: the other side of a Teams, Zoom or Meet call (works with headphones)">+ LAPTOP SOUND</button>
                 <button id="btn-record" class="go rec"><span class="rec-dot"></span>RECORD</button>
               </div>
+              <div id="brief" class="brief hidden"></div>
             </div>
             <div>
               <div class="section-title">System</div>
@@ -63,6 +65,7 @@
 
           <div class="section-title list-title">
             <span id="list-name">Meetings</span>
+            <span class="fmt-row lib-mode" id="lib-mode"><span class="fmt-opt active" data-v="list">LIST</span><span class="fmt-opt" data-v="calendar">CALENDAR</span></span>
             <button id="btn-archived" class="hbtn" title="Meetings you archived">ARCHIVED</button>
             <div id="join-bar" class="join-bar hidden">
               <span id="join-count" class="field-note"></span>
@@ -72,10 +75,20 @@
             </div>
             <input id="search" class="hsearch" placeholder="// search" />
           </div>
-          <table class="dtable">
+          <table class="dtable" id="lib-table">
             <thead><tr><th class="sel-col" title="Tick meetings to join or archive them"></th><th class="num-col">#</th><th>Title</th><th>Date</th><th class="r">Length</th><th class="r">Outputs</th><th>Status</th><th></th></tr></thead>
             <tbody id="meeting-rows"></tbody>
           </table>
+          <div id="cal" class="cal hidden">
+            <div class="cal-head">
+              <button id="cal-prev" class="hbtn" title="Previous month">‹</button>
+              <span id="cal-month" class="cal-month"></span>
+              <button id="cal-next" class="hbtn" title="Next month">›</button>
+              <button id="cal-today" class="hbtn">TODAY</button>
+              <span class="field-note cal-key">// meetings, and to-dos on their due day</span>
+            </div>
+            <div id="cal-grid" class="cal-grid"></div>
+          </div>
           <div id="setup-warning" class="setup-warning hidden"></div>
         </div>
       </section>
@@ -194,7 +207,28 @@
         </div>
       </section>
 
-      <!-- ───────── 03 BRAIN ───────── -->
+      <!-- ───────── 03 TO-DO ───────── -->
+      <section id="v-todo" class="view">
+        <div class="dash">
+          <div class="section-title list-title">
+            <span>To-do</span>
+            <span class="fmt-row" id="td-filter"><span class="fmt-opt active" data-v="open">OPEN</span><span class="fmt-opt" data-v="done">DONE</span><span class="fmt-opt" data-v="all">ALL</span></span>
+            <select id="td-who" class="td-who" title="Whose to-dos"><option value="">Everyone</option></select>
+            <input id="td-search" class="hsearch" placeholder="// search" />
+          </div>
+          <div class="td-add">
+            <input id="td-text" dir="auto" placeholder="// add a to-do: what needs doing" />
+            <input id="td-owner" dir="auto" placeholder="// who" list="td-owners" />
+            <input id="td-date" type="date" title="Due date (optional)" />
+            <button id="td-add" class="hbtn accent">ADD</button>
+            <datalist id="td-owners"></datalist>
+          </div>
+          <div id="td-list" class="td-list"></div>
+          <div id="td-note" class="field-note td-note"></div>
+        </div>
+      </section>
+
+      <!-- ───────── 04 BRAIN ───────── -->
       <section id="v-brain" class="view">
         <div class="brain-top">
           <div class="brain-ask">
@@ -213,7 +247,7 @@
         </div>
       </section>
 
-      <!-- ───────── 04 MONITOR ───────── -->
+      <!-- ───────── 05 MONITOR ───────── -->
       <section id="v-monitor" class="view">
         <div class="dash">
           <div class="metrics">
@@ -247,7 +281,7 @@
         </div>
       </section>
 
-      <!-- ───────── 05 SETTINGS ───────── -->
+      <!-- ───────── 06 SETTINGS ───────── -->
       <section id="v-settings" class="view">
         <div class="settings">
           <nav class="s-nav" id="s-nav">
@@ -334,7 +368,7 @@
                     <div class="fmt-row" id="s-effort"><div class="fmt-opt" data-v="">DEFAULT</div><div class="fmt-opt" data-v="low">LOW</div><div class="fmt-opt" data-v="medium">MED</div><div class="fmt-opt" data-v="high">HIGH</div></div>
                   </div>
                 </div>
-                <div class="field-note">// Bring your own key. It is checked, then kept in the Windows Credential Manager, never in Mahdar's files or log. The transcript is sent to Anthropic and billed to your API credits; spend is shown in // 04 Monitor.</div>
+                <div class="field-note">// Bring your own key. It is checked, then kept in the Windows Credential Manager, never in Mahdar's files or log. The transcript is sent to Anthropic and billed to your API credits; spend is shown in // 05 Monitor.</div>
                 <div class="card-sub">Claude Code</div>
                 <div class="field"><label>W15 / Model</label>
                   <div class="fmt-row" id="s-claude-model"><div class="fmt-opt" data-v="haiku">HAIKU</div><div class="fmt-opt" data-v="sonnet">SONNET</div><div class="fmt-opt" data-v="opus">OPUS</div></div>
@@ -361,7 +395,7 @@
                 <div class="field"><label>A5 / Also record the laptop's sound</label>
                   <div class="fmt-row" id="s-laptop"><div class="fmt-opt" data-v="on">ON</div><div class="fmt-opt" data-v="off">OFF</div></div>
                 </div>
-                <div class="field-note">// For online meetings (Teams, Zoom, Meet, WhatsApp): what the laptop plays, so the other side, is recorded together with your microphone, also with headphones. With speakers the microphone hears them too, which is fine; headphones give the cleanest recording. Same as + LAPTOP SOUND next to RECORD.</div>
+                <div class="field-note">// For online meetings (Teams, Zoom, Meet, WhatsApp): what the laptop plays, so the other side, is recorded together with your microphone, also with headphones. In a room it changes nothing, apart from sounds the laptop itself makes (a notification chime). With speakers the microphone hears the call too, a moment later: the recording screen then suggests headphones, which give a cleaner transcript. Same as ✓ LAPTOP SOUND next to RECORD.</div>
                 <div class="card-sub">Stealth</div>
                 <div class="field"><label>A4 / Start recordings in stealth</label>
                   <div class="fmt-row" id="s-stealth"><div class="fmt-opt" data-v="on">ON</div><div class="fmt-opt" data-v="off">OFF</div></div>
@@ -418,7 +452,7 @@
                 <div class="field"><label>S1 / Keep Mahdar running</label>
                   <div class="fmt-row" id="s-watchdog"><div class="fmt-opt" data-v="on">ON</div><div class="fmt-opt" data-v="off">OFF</div></div>
                 </div>
-                <div class="field-note">// A small background helper restarts Mahdar if it crashes or hangs (interrupted transcriptions resume) and starts it when you log in to Windows. Closing Mahdar yourself is respected. Its activity is in // 04 Monitor.</div>
+                <div class="field-note">// A small background helper restarts Mahdar if it crashes or hangs (interrupted transcriptions resume) and starts it when you log in to Windows. Closing Mahdar yourself is respected. Its activity is in // 05 Monitor.</div>
                 <div class="card-sub">Updates</div>
                 <div id="upd-status" class="sys-grid"></div>
                 <div class="field"><label>S2 / Update automatically</label>
@@ -448,11 +482,14 @@
         <div class="tl-bar big rec-only"><div class="tl-fill" id="rec-level"></div></div>
         <div id="rec-laptop" class="rec-laptop rec-only hidden"><span class="lbl">LAPTOP SOUND</span><div class="tl-bar"><div class="tl-fill" id="rec-laptop-level"></div></div></div>
         <div id="rec-laptop-off" class="field-note warn rec-only hidden">// the laptop's sound can't be recorded right now: microphone only (Mahdar keeps trying)</div>
+        <div id="rec-echo" class="field-note rec-only hidden">// the microphone also hears the call through the speakers: headphones give a cleaner transcript</div>
         <div class="field"><label>Title</label><input id="rec-title" placeholder="// optional" /></div>
+        <div id="rec-brief" class="brief rec-only hidden"></div>
         <div class="field"><label>Notes</label><textarea id="rec-notes" rows="7" dir="auto" spellcheck="false" placeholder="// type as you go: each new line gets the recording time"></textarea></div>
         <div id="rec-gaps" class="field-note warn rec-only"></div>
         <div class="rec-actions">
           <span id="rec-quiet" class="quiet-status stealth-only"></span>
+          <button id="btn-mark" class="hbtn">★ MARK</button>
           <button id="btn-stealth" class="hbtn">◐ STEALTH</button>
           <button id="btn-pause" class="hbtn" title="Pause: the microphone turns off until you resume">❚❚ PAUSE</button>
           <button id="btn-stop" class="go-btn">STOP &amp; TRANSCRIBE</button>

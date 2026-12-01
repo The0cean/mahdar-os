@@ -131,7 +131,7 @@ pub fn index_text(s: &str) -> String {
     search_words(s).join(" ")
 }
 
-const STOP: &[&str] = &[
+pub(crate) const STOP: &[&str] = &[
     "the", "and", "for", "with", "what", "who", "when", "where", "which", "how", "did", "does", "was", "were", "are", "is",
     "about", "from", "that", "this", "have", "has", "had", "any", "all", "our", "we", "they", "you", "said", "say", "tell",
     "me", "of", "to", "in", "on", "at", "a", "an", "or", "be", "it", "do", "us", "there", "their",

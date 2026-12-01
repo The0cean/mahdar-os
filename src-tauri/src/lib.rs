@@ -823,7 +823,16 @@ pub(crate) fn import_path(app: &AppHandle, p: &Path) -> CmdResult<String> {
     } else {
         stem
     };
-    let m = new_meeting(&state, title, p.display().to_string())?;
+    let mut m = new_meeting(&state, title, p.display().to_string())?;
+    // Dated by the file, as a join is: a recording imported later (watch folder, a phone's voice
+    // memo) goes on the day it was made, in the calendar and the list.
+    if let Ok(t) = std::fs::metadata(p).and_then(|x| x.modified()) {
+        let t: chrono::DateTime<Local> = t.into();
+        if t < m.created && chrono::Datelike::year(&t) >= 2000 {
+            m.created = t;
+            state.store.save_meeting(&m).map_err(err)?;
+        }
+    }
     let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     log::info(
         "import",
@@ -1296,13 +1305,15 @@ struct RecordingLevel {
     /// Whether the laptop's sound is recorded too, and its level 0..1.
     laptop: audio::Laptop,
     laptop_level: f32,
+    /// The microphone hears the laptop's speakers: headphones would give a cleaner recording.
+    echo: bool,
 }
 
 #[tauri::command]
 fn recording_level(state: State<AppState>) -> Option<RecordingLevel> {
     state.recorder.lock().unwrap().as_ref().map(|(r, _)| {
         let (laptop, laptop_level) = r.laptop();
-        RecordingLevel { level: r.level(), seconds: r.seconds(), gaps: r.gaps(), paused: r.is_paused(), laptop, laptop_level }
+        RecordingLevel { level: r.level(), seconds: r.seconds(), gaps: r.gaps(), paused: r.is_paused(), laptop, laptop_level, echo: r.speakers_echo() }
     })
 }
 
@@ -1670,6 +1681,12 @@ pub fn run() {
             brain::brain_entity,
             brain::brain_ask,
             brain::brain_asks,
+            brain::todo_list,
+            brain::todo_add,
+            brain::todo_edit,
+            brain::todo_done,
+            brain::todo_remove,
+            brain::brain_brief,
             brain::brain_thread,
             brain::brain_delete_thread,
             open_log_folder,

@@ -197,6 +197,25 @@ textarea { resize: none; line-height: 1.6; }
 .mon-log .ev.WARN { box-shadow: inset 3px 0 0 var(--orange); } .mon-log .ev.WARN .lv { color: var(--orange); }
 .mon-log .ev.ERROR { box-shadow: inset 3px 0 0 var(--red); } .mon-log .ev.ERROR .lv { color: var(--red); }
 .mon-log .ev .m { color: var(--text2); overflow-wrap: anywhere; unicode-bidi: plaintext; }
+/* to-do */
+.td-add { display: flex; gap: 8px; }
+.td-add input { flex: 1; min-width: 0; font-size: 16px; padding: 10px; }
+.td-add .btn { width: 72px; flex: none; padding: 0; display: grid; place-items: center; }
+.td-group { font-family: var(--mono); font-size: 10px; color: var(--text4); text-transform: uppercase; letter-spacing: 1.5px; padding: 16px 16px 6px; }
+.td-group.late { color: var(--red); }
+.td-row { display: flex; gap: 12px; align-items: flex-start; padding: 12px 8px 12px 14px; border-bottom: 1px solid var(--border); }
+.td-check { width: 26px; height: 26px; flex: none; border: 1.5px solid var(--text3); display: grid; place-items: center; font-size: 15px; color: var(--accent); margin-top: 1px; }
+.td-row.done .td-check { border-color: var(--accent); }
+.td-main { flex: 1; min-width: 0; text-align: start; }
+.td-text { font-size: 15.5px; line-height: 1.45; unicode-bidi: plaintext; text-align: start; }
+.td-row.done .td-text { color: var(--text4); text-decoration: line-through; }
+.td-meta { font-family: var(--mono); font-size: 11px; color: var(--text4); margin-top: 4px; display: flex; flex-wrap: wrap; gap: 2px 10px; }
+.td-meta .who { color: var(--text2); }
+.td-meta .late { color: var(--red); font-weight: 700; }
+.td-meta .soon { color: var(--orange); }
+.td-meta .src { color: var(--accent); unicode-bidi: plaintext; font-family: var(--sans); font-size: 12px; }
+.td-rm { color: var(--text4); font-size: 20px; padding: 0 8px 6px; line-height: 1; flex: none; }
+
 /* sheet */
 .sheet-bg { position: fixed; inset: 0; background: rgba(0, 0, 0, .55); z-index: 40; }
 .sheet { position: fixed; left: 0; right: 0; bottom: 0; z-index: 41; background: var(--bg); border-top: 1px solid var(--text); padding: 16px 16px calc(16px + env(safe-area-inset-bottom)); max-height: 85vh; overflow-y: auto; animation: up .18s ease-out; }
@@ -266,6 +285,14 @@ textarea { resize: none; line-height: 1.6; }
   </div>
 </main>
 
+<main id="v-todo" class="hidden">
+  <div class="section" style="padding-bottom:4px">
+    <div class="td-add"><input id="td-text" dir="auto" placeholder="// add a to-do" enterkeyhint="done" /><button class="btn" id="td-add">ADD</button></div>
+    <div class="seg-ctl" id="td-filter" style="margin-top:10px"><button data-v="open" class="on">OPEN</button><button data-v="done">DONE</button><button data-v="all">ALL</button></div>
+  </div>
+  <div id="td-body"></div>
+</main>
+
 <main id="v-brain" class="hidden">
   <div class="section" style="padding-bottom:8px">
     <div class="b-ask"><textarea id="b-q" rows="2" dir="auto" placeholder="// ask across all your meetings"></textarea><button class="btn" id="b-ask">ASK</button></div>
@@ -319,6 +346,7 @@ textarea { resize: none; line-height: 1.6; }
 <nav class="tabbar">
   <button data-v="list" class="on">MEETINGS</button>
   <button data-v="record"><span class="rec-dot"></span>RECORD</button>
+  <button data-v="todo" id="tab-todo">TO-DO</button>
   <button data-v="brain">BRAIN</button>
   <button data-v="monitor">MONITOR</button>
   <button data-v="settings">SETTINGS</button>
@@ -410,7 +438,7 @@ function closeSheet() { $("sheet-root").innerHTML = ""; }
 // ───── navigation ─────
 function show(v) {
   view = v;
-  for (const id of ["list", "meeting", "record", "brain", "monitor", "settings"]) $("v-" + id).classList.toggle("hidden", id !== v);
+  for (const id of ["list", "meeting", "record", "todo", "brain", "monitor", "settings"]) $("v-" + id).classList.toggle("hidden", id !== v);
   document.querySelectorAll(".tabbar button").forEach((b) => b.classList.toggle("on", b.dataset.v === v || (v === "meeting" && b.dataset.v === "list")));
   const inMeeting = v === "meeting";
   $("back").classList.toggle("hidden", !inMeeting);
@@ -427,6 +455,7 @@ function show(v) {
   clearTimeout(monT);
   if (v === "monitor") loadMonitor();
   if (v === "brain") loadBrain();
+  if (v === "todo") loadTodos();
 }
 
 // ───── polling: one loop for list, meeting and progress ─────
@@ -435,6 +464,7 @@ async function poll() {
   try {
     progress = await api("/api/progress");
     if (view === "list") await loadList(true);
+    if (view === "todo") await loadTodos(true);
     if (current && (generating === current.id || asking)) {
       const p = progress[current.id];
       if (p && p.stage.startsWith("failed")) {
@@ -982,6 +1012,56 @@ function renderMonitor() {
     : '<div class="empty">// nothing here</div>';
 }
 
+// ───── to-do ─────
+let todos = [];
+const dayKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const fromDayKey = (k) => { const [y, m, d] = k.split("-").map(Number); return new Date(y, m - 1, d); };
+const daysUntil = (k) => Math.round((fromDayKey(k) - fromDayKey(dayKey(new Date()))) / 86400000);
+const dayLabel = (k) => { const d = fromDayKey(k); return `${d.toLocaleString("en", { weekday: "short" })} ${d.getDate()} ${d.toLocaleString("en", { month: "short" })}`; };
+async function loadTodos(quiet) {
+  try { todos = await api("/api/todos"); }
+  catch (e) { if (!quiet) $("td-body").innerHTML = `<div class="empty">// ${esc(e.message)}</div>`; return; }
+  const open = todos.filter((t) => !t.done_at).length;
+  $("tab-todo").textContent = open ? `TO-DO ${open}` : "TO-DO";
+  if (view === "todo") renderTodos();
+}
+function dueText(t) {
+  if (!t.due_date) return t.due ? `<span>due: ${esc(t.due)}</span>` : "";
+  const n = daysUntil(t.due_date);
+  if (t.done_at) return `<span>was due ${dayLabel(t.due_date)}</span>`;
+  if (n < 0) return `<span class="late">overdue · ${dayLabel(t.due_date)}</span>`;
+  if (n === 0) return `<span class="soon">due today</span>`;
+  if (n === 1) return `<span class="soon">due tomorrow</span>`;
+  return `<span>due ${dayLabel(t.due_date)}</span>`;
+}
+function renderTodos() {
+  const f = ($("td-filter").querySelector("button.on") || {}).dataset?.v || "open";
+  const shown = todos.filter((t) => f === "all" || (f === "done") === !!t.done_at);
+  const open = shown.filter((t) => !t.done_at);
+  const groups = [
+    ["Overdue", "late", open.filter((t) => t.due_date && daysUntil(t.due_date) < 0)],
+    ["Today", "", open.filter((t) => t.due_date && daysUntil(t.due_date) === 0)],
+    ["Next 7 days", "", open.filter((t) => t.due_date && daysUntil(t.due_date) > 0 && daysUntil(t.due_date) <= 7)],
+    ["Later", "", open.filter((t) => t.due_date && daysUntil(t.due_date) > 7)],
+    ["No due date", "", open.filter((t) => !t.due_date)],
+    ["Done", "", shown.filter((t) => t.done_at).sort((a, b) => b.done_at.localeCompare(a.done_at))],
+  ].filter((g) => g[2].length);
+  const row = (t) => `<div class="td-row${t.done_at ? " done" : ""}" data-id="${t.id}">
+    <button class="td-check" aria-label="${t.done_at ? "Not done yet" : "Done"}">${t.done_at ? "✓" : ""}</button>
+    <button class="td-main"${t.meeting_id ? ` data-m="${esc(t.meeting_id)}" data-t="${t.ts ?? 0}"` : ""}><div class="td-text" dir="auto">${esc(t.text)}</div>
+      <div class="td-meta">${t.owner ? `<span class="who" dir="auto">${esc(t.owner)}</span>` : ""}${dueText(t)}${t.meeting_id ? `<span class="src" dir="auto">${esc(shortT(t.title))}${t.ts !== null ? " · " + ts(t.ts) : ""}</span>` : "<span>added by you</span>"}</div></button>
+    <button class="td-rm" aria-label="Remove">×</button></div>`;
+  $("td-body").innerHTML = groups.length
+    ? groups.map(([name, cls, list]) => `<div class="td-group ${cls}">${name} · ${list.length}</div>${list.map(row).join("")}`).join("")
+    : `<div class="empty">// ${f === "done" ? "nothing ticked off yet" : todos.length ? "all done" : "no to-dos yet<br>// action items from your meetings appear here once the Brain has read them"}</div>`;
+}
+async function addTodo() {
+  const box = $("td-text");
+  if (!box.value.trim()) return;
+  try { await post("/api/todos", { text: box.value }); box.value = ""; await loadTodos(); }
+  catch (e) { toast(e.message, true); }
+}
+
 // ───── brain ─────
 let brainSt = null, brainEnts = [], brainScope = null, brainAsking = false, brainView = "home", brainKey = null, brainT = 0;
 // The open conversation (id of its first question), its turns oldest first, and a question being answered.
@@ -1166,6 +1246,29 @@ $("b-engine").onchange = () => {
   saveQuick({ brain_provider: v === "same" ? null : v === "local" ? local : { kind: "claude_api", model: v.slice(4), effort } });
 };
 $("theme").onclick = toggleTheme;
+$("td-add").onclick = addTodo;
+$("td-text").onkeydown = (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); addTodo(); } };
+$("td-filter").addEventListener("click", () => setTimeout(renderTodos));
+$("td-body").onclick = async (e) => {
+  const row = e.target.closest(".td-row");
+  if (!row) return;
+  const id = Number(row.dataset.id), t = todos.find((x) => x.id === id);
+  if (!t) return;
+  try {
+    if (e.target.closest(".td-check")) {
+      await post(`/api/todos/${id}/done`, { done: !t.done_at });
+      if (!t.done_at) toast("Done ✓");
+      await loadTodos();
+    } else if (e.target.closest(".td-rm")) {
+      if (t.meeting_id && !confirm(`Take “${t.text}” off the list? It won't come back when the meeting is read again.`)) return;
+      await api(`/api/todos/${id}`, { method: "DELETE" });
+      await loadTodos();
+    } else {
+      const main = e.target.closest(".td-main");
+      if (main && main.dataset.m) openAt(main.dataset.m, Number(main.dataset.t));
+    }
+  } catch (err) { toast(err.message, true); }
+};
 $("b-ask").onclick = () => brainAsk(false);
 $("b-index").onclick = () => brainIndex(null);
 $("b-scope").onclick = () => { brainScope = null; renderBrainStatus(); };
@@ -1195,6 +1298,7 @@ function checkLaptopVersion() {
 checkLaptopVersion();
 document.addEventListener("visibilitychange", () => { if (!document.hidden) checkLaptopVersion(); });
 api("/api/templates").then((t) => (templates = t)).catch(() => {});
+loadTodos(true);
 schedulePoll(3000);
 </script>
 </body>
