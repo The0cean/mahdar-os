@@ -291,6 +291,7 @@
             <a data-to="set-brain">Brain</a>
             <a data-to="set-outputs">Custom outputs</a>
             <a data-to="set-phone">Phone</a>
+            <a data-to="set-storage">Storage</a>
             <a data-to="set-system">System</a>
           </nav>
           <div class="s-body">
@@ -298,7 +299,11 @@
               <div class="section-title">Transcription</div>
               <div class="export-card">
                 <div id="model-status" class="sys-grid"></div>
-                <div class="field"><label>T1 / Model file</label><input id="s-model" spellcheck="false" /></div>
+                <div class="field"><label>T1 / Speech model</label>
+                  <div class="input-row"><select id="s-model-pick"></select><button id="btn-model-browse" class="hbtn" title="Use a model file from anywhere">BROWSE…</button><button id="btn-model-show" class="hbtn" title="Show the file in File Explorer">SHOW</button></div>
+                  <input id="s-model" type="hidden" />
+                  <div class="field-note path" id="s-model-path"></div>
+                </div>
                 <div class="field-row">
                   <div class="field"><label>T2 / Run on</label>
                     <div class="fmt-row" id="s-backend"><div class="fmt-opt" data-v="vulkan">GPU</div><div class="fmt-opt" data-v="cpu">CPU</div><div class="fmt-opt" data-v="auto">AUTO</div></div>
@@ -307,7 +312,7 @@
                     <div class="fmt-row" id="s-language"><div class="fmt-opt" data-v="ar">ARABIC + EN</div><div class="fmt-opt" data-v="en">ENGLISH</div></div>
                   </div>
                 </div>
-                <div class="field-note">// Any GGUF of the speech model works: put it in the data folder's <code>models</code> and point T1 at it. Q5_K_M is smaller and about as accurate as Q8_0.</div>
+                <div class="field-note">// T1 lists the speech models in the data folder's <code>models</code> (Settings → Storage); BROWSE uses a file from anywhere. Any GGUF of the speech model works: Q5_K_M is smaller and about as accurate as Q8_0.</div>
                 <div class="card-sub">Speakers</div>
                 <div id="diar-status" class="sys-grid"></div>
                 <div class="field"><label>T4 / Detect speakers</label>
@@ -339,7 +344,11 @@
                 <div class="card-sub">Local writer</div>
                 <div class="field-row">
                   <div class="field"><label>W5 / Server URL</label><input id="s-local-url" spellcheck="false" /></div>
-                  <div class="field"><label>W6 / Model</label><input id="s-local-model" spellcheck="false" /></div>
+                  <div class="field"><label>W6 / Model</label>
+                    <div class="input-row"><input id="s-local-model" spellcheck="false" list="s-local-models" placeholder="// pick or type a model name" /><button id="btn-local-list" class="hbtn" title="Ask the server at W5 which models it has">↻ LIST</button></div>
+                    <datalist id="s-local-models"></datalist>
+                    <div class="field-note" id="s-local-models-note"></div>
+                  </div>
                 </div>
                 <div class="field-row">
                   <div class="field"><label>W7 / Temperature</label><input id="s-local-temp" type="number" min="0" max="1.5" step="0.1" /></div>
@@ -446,6 +455,14 @@
               </div>
             </section>
 
+            <section class="s-group" id="set-storage">
+              <div class="section-title">Storage · where everything is saved</div>
+              <div class="export-card">
+                <div id="storage" class="storage"><div class="field-note">// looking…</div></div>
+                <div class="field-note">// Everything stays on this laptop, in these places. The Claude API key isn't in any of them: it's in the Windows Credential Manager. To back up or move to a new laptop, copy the whole data folder while Mahdar is closed. OPEN shows a place in File Explorer; COPY puts its path on the clipboard.</div>
+              </div>
+            </section>
+
             <section class="s-group" id="set-system">
               <div class="section-title">System</div>
               <div class="export-card">
@@ -462,8 +479,7 @@
                 <div id="upd-notes" class="md upd-notes" hidden></div>
                 <div class="field-note">// New versions download in the background from GitHub Releases (checked at start and every 6 hours) and install when you restart or close Mahdar, never while recording, transcribing or writing. Your meetings and settings are kept. Only installers signed with Mahdar's update key are accepted.</div>
                 <div class="card-sub">Data</div>
-                <div class="input-row"><button id="btn-data-folder" class="hbtn">OPEN DATA FOLDER</button><button id="btn-log-folder-s" class="hbtn">OPEN LOG FOLDER</button></div>
-                <div class="field-note" id="s-data-dir"></div>
+                <div class="field-note">// Where meetings, models, the Brain, settings and the log are saved, with their sizes: <a data-goto="set-storage">Storage</a>.</div>
               </div>
             </section>
           </div>
@@ -549,6 +565,7 @@
       <button data-x="copy-all" title="Notes, every output and the transcript">COPY EVERYTHING</button>
       <button data-x="all" title="Notes, every output and the transcript, in one file">EVERYTHING · .md</button>
       <button data-x="audio" data-need="audio" title="The recording as it plays here (trims and joins included)">AUDIO · .wav</button>
+      <button data-x="folder" title="This meeting's folder: audio.wav and meeting.json (transcript, notes, outputs)">OPEN MEETING FOLDER</button>
     </div>
     <div id="print-area" class="print-area"></div>
     <div id="toast" class="toast hidden"></div>

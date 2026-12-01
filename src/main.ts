@@ -86,8 +86,8 @@ const LOCAL_MODEL = "gemma4-it:12b";
 let cursorModel = ""; // remembered (in localStorage) while another engine is selected
 
 /** "Cohere Transcribe Arabic · Q5_K_M" from the configured model file. */
-function speechModelName() {
-  const file = settings.model_path.split(/[\\/]/).pop() ?? "";
+function speechModelName(path = settings.model_path) {
+  const file = path.split(/[\\/]/).pop() ?? "";
   const quant = file.match(/-((?:Q\d\w*)|F16|BF16|F32)\.gguf$/i)?.[1];
   return file.toLowerCase().startsWith("cohere-transcribe-arabic") ? `Cohere Transcribe Arabic${quant ? ` · ${quant}` : ""}` : file || "speech model";
 }
@@ -2074,6 +2074,7 @@ async function renderSettings() {
   $<HTMLInputElement>("s-watch").value = settings.watch_folder ?? "";
   $<HTMLTextAreaElement>("s-glossary").value = settings.glossary ?? "";
   $<HTMLInputElement>("s-model").value = settings.model_path;
+  renderSpeechModels().catch((e) => toast(String(e), true));
   setFmt("s-backend", settings.backend);
   setFmt("s-language", settings.language);
   const p = settings.provider;
@@ -2106,13 +2107,93 @@ async function renderSettings() {
   setFmt("s-local-autostart", settings.local.autostart ? "on" : "off");
   setFmt("s-auto-update", settings.auto_update ? "on" : "off");
   renderCustomTemplates();
-  $("s-data-dir").textContent = `// data: ${status.data_dir}`;
+  renderStorage();
+  listLocalModels();
   markSettingsDirty(false);
   // Slow lookups (Credential Manager, network adapters, Tailscale) fill in when they answer,
   // so the page shows at once.
   renderApiKey().catch((e) => toast(String(e), true));
   renderRemote().catch((e) => toast(String(e), true));
   invoke<UpdateInfo>("update_status").then((u) => { upd = u; renderUpdate(); }).catch(() => { /* shown on the next check */ });
+}
+
+// ───────── storage and model pickers ─────────
+interface Place { key: string; label: string; path: string; bytes: number; detail: string; exists: boolean; file: boolean }
+const size = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e6 ? `${Math.round(b / 1e6)} MB` : b >= 1e3 ? `${Math.round(b / 1e3)} KB` : `${b} B`);
+const openPlace = (key: string) => invoke("open_place", { key }).catch((e) => toast(String(e), true));
+
+/** Settings → Storage: every place Mahdar keeps something, with its path and size. */
+async function renderStorage() {
+  const box = $("storage");
+  let places: Place[];
+  try { places = await invoke<Place[]>("storage_info"); } catch (e) { box.innerHTML = `<div class="field-note warn">// ${esc(String(e))}</div>`; return; }
+  box.innerHTML = places.map((p) => `<div class="st-row${p.key === "data" ? " st-top" : ""}">
+    <div class="st-info"><div class="st-name">${esc(p.label)}</div><div class="st-path" title="${esc(p.path)}">${esc(p.path)}</div></div>
+    <div class="st-size">${p.exists ? size(p.bytes) : "not there yet"}${p.exists && p.detail ? `<span>${esc(p.detail)}</span>` : ""}</div>
+    <div class="st-acts"><button class="hbtn" data-open="${esc(p.key)}" title="${p.file ? "Show the file in File Explorer" : "Open the folder in File Explorer"}">OPEN</button><button class="hbtn" data-copy="${esc(p.path)}" title="Copy the path">COPY</button></div>
+  </div>`).join("");
+  box.querySelectorAll<HTMLButtonElement>("[data-open]").forEach((b) => (b.onclick = () => openPlace(b.dataset.open!)));
+  box.querySelectorAll<HTMLButtonElement>("[data-copy]").forEach((b) => (b.onclick = async () => { await navigator.clipboard.writeText(b.dataset.copy!); toast("Path copied"); }));
+}
+
+/** T1: the speech models found, by name and size; the full path of the chosen one under it. */
+async function renderSpeechModels() {
+  const list = await invoke<{ path: string; bytes: number }[]>("speech_models");
+  const cur = $<HTMLInputElement>("s-model").value;
+  if (!list.some((m) => m.path === cur)) list.push({ path: cur, bytes: 0 });
+  $("s-model-pick").innerHTML = list.map((m) => `<option value="${esc(m.path)}">${esc(speechModelName(m.path))}${m.bytes ? ` · ${size(m.bytes)}` : " · not downloaded"}</option>`).join("");
+  $<HTMLSelectElement>("s-model-pick").value = cur;
+  showModelPath();
+}
+function showModelPath() {
+  const v = $<HTMLInputElement>("s-model").value;
+  $("s-model-path").textContent = `// ${v}${v !== settings.model_path ? " · press SAVE SETTINGS to use it" : ""}`;
+}
+function pickSpeechModel(path: string) {
+  $<HTMLInputElement>("s-model").value = path;
+  const sel = $<HTMLSelectElement>("s-model-pick");
+  if (![...sel.options].some((o) => o.value === path)) sel.add(new Option(`${speechModelName(path)} · ${path.split(/[\\/]/).slice(-2, -1)[0] ?? ""}`, path));
+  sel.value = path;
+  showModelPath();
+  markSettingsDirty();
+}
+
+/** W6: the models the local server at W5 offers, as buttons to pick from. */
+let localListSeq = 0;
+async function listLocalModels() {
+  const seq = ++localListSeq;
+  const url = $<HTMLInputElement>("s-local-url").value.trim() || LOCAL_URL;
+  const note = $("s-local-models-note");
+  note.textContent = `// asking ${url} for its models…`;
+  try {
+    const ids = await invoke<string[]>("local_models", { baseUrl: url });
+    if (seq !== localListSeq) return;
+    const cur = $<HTMLInputElement>("s-local-model").value.trim();
+    note.innerHTML = ids.length
+      ? `<span>// on the server · click one to use it${cur && !ids.includes(cur) ? ` · “${esc(cur)}” isn't one of them` : ""}</span><div class="model-chips">${ids.map((i) => `<button class="hbtn${i === cur ? " on" : ""}" data-m="${esc(i)}">${esc(i)}</button>`).join("")}</div>`
+      : "// the server answers but lists no models";
+    note.querySelectorAll<HTMLButtonElement>("[data-m]").forEach((b) => (b.onclick = () => {
+      $<HTMLInputElement>("s-local-model").value = b.dataset.m!;
+      markSettingsDirty();
+      listLocalModels();
+    }));
+  } catch {
+    if (seq !== localListSeq) return;
+    note.textContent = `// nothing answers at ${url} right now: start the local server (or turn on W10, then write something once) to pick from its models, or type a name`;
+  }
+}
+
+function wireStoragePickers() {
+  $("s-model-pick").onchange = () => pickSpeechModel($<HTMLSelectElement>("s-model-pick").value);
+  $("btn-model-browse").onclick = async () => {
+    const cur = $<HTMLInputElement>("s-model").value;
+    const f = await open({ multiple: false, defaultPath: cur.replace(/[\\/][^\\/]*$/, "") || undefined, filters: [{ name: "Speech model (GGUF)", extensions: ["gguf"] }] });
+    if (typeof f === "string") pickSpeechModel(f);
+  };
+  $("btn-model-show").onclick = () => openPlace($<HTMLInputElement>("s-model").value === settings.model_path ? "speech" : "models");
+  $("btn-local-list").onclick = listLocalModels;
+  $("s-local-url").addEventListener("change", listLocalModels);
+  $("s-local-model").addEventListener("change", listLocalModels);
 }
 
 function markSettingsDirty(dirty = true) {
@@ -2128,6 +2209,7 @@ function initSettingsNav() {
   const mark = (id: string) => links.forEach((a) => a.classList.toggle("on", a.dataset.to === id));
   // Scroll only the settings pane (scrollIntoView would also shift the window).
   links.forEach((a) => (a.onclick = () => { box.scrollTo({ top: $(a.dataset.to!).offsetTop - 32, behavior: "smooth" }); mark(a.dataset.to!); }));
+  document.querySelectorAll<HTMLElement>("[data-goto]").forEach((a) => (a.onclick = () => box.scrollTo({ top: $(a.dataset.goto!).offsetTop - 32, behavior: "smooth" })));
   box.addEventListener("scroll", () => {
     const top = box.getBoundingClientRect().top + 40;
     let cur = links[0].dataset.to!;
@@ -2278,6 +2360,7 @@ async function exportAs(what: string) {
         setTimeout(() => window.print(), 50);
         break;
       }
+      case "folder": await openPlace(`meeting:${m.id}`); break;
       case "audio": {
         const path = await saveAs(m.title, "wav", "Audio");
         if (path) { toast("Saving audio…"); await invoke("export_audio", { id: m.id, path }); toast("Saved audio"); }
@@ -2556,8 +2639,7 @@ async function init() {
   refreshBrainStatus();
   $("mon-search").oninput = renderMonitor;
   $("btn-log-folder").onclick = () => invoke("open_log_folder").catch((e) => toast(String(e), true));
-  $("btn-log-folder-s").onclick = () => invoke("open_log_folder").catch((e) => toast(String(e), true));
-  $("btn-data-folder").onclick = () => invoke("open_data_folder").catch((e) => toast(String(e), true));
+  wireStoragePickers();
   initSettingsNav();
   $("upd-tag").onclick = installUpdate;
   $("btn-upd-install").onclick = installUpdate;

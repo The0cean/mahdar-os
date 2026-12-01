@@ -44,7 +44,7 @@ After that Mahdar updates itself: new versions download in the background from t
 | `src-tauri` | Tauri 2 desktop shell and commands. `native/` holds `transcribe.dll` and the ggml backends (v0.3.1, CPU + Vulkan). |
 | `src`, `index.html` | UI (TypeScript + Vite). |
 
-Data is stored in `%APPDATA%\com.mahdar.app\`: `settings.json` and `meetings\<id>\{meeting.json,audio.wav}`.
+Data is stored in `%APPDATA%\com.mahdar.app\`: `settings.json` and `meetings\<id>\{meeting.json,audio.wav}`. Settings → Storage lists every place Mahdar keeps something (meetings, models, the Brain index, settings, the log, the watch folder) with its full path and size, and opens it in File Explorer; EXPORT ▾ → OPEN MEETING FOLDER opens one meeting's.
 
 ## Develop
 

@@ -512,3 +512,19 @@ mark { background: var(--accent); color: #fff; padding: 0 2px; }
 .brief-t .late { color: var(--red); }
 .brief-t .soon { color: var(--orange); }
 .brief-more { font-family: var(--mono); font-size: 10px; cursor: pointer; }
+
+/* ── Settings: storage and model pickers ── */
+.storage { display: flex; flex-direction: column; margin-bottom: 4px; }
+.st-row { display: grid; grid-template-columns: minmax(0, 1fr) 110px auto; gap: 14px; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--border); }
+.st-row:last-child { border-bottom: none; }
+.st-row.st-top { border-bottom: 2px solid var(--border); }
+.st-row.st-top .st-name { color: var(--accent); }
+.st-name { font-family: var(--mono); font-size: 12px; font-weight: 600; }
+.st-path { font-family: var(--mono); font-size: 11px; color: var(--text3); margin-top: 3px; word-break: break-all; user-select: text; cursor: text; direction: ltr; text-align: left; }
+.st-size { font-family: var(--mono); font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; }
+.st-size span { display: block; font-size: 10px; color: var(--text4); }
+.st-acts { display: flex; gap: 4px; }
+.field-note.path { word-break: break-all; user-select: text; }
+.model-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.model-chips .hbtn { font-size: 11px; padding: 3px 8px; }
+#s-model-pick { flex: 1; }
