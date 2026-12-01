@@ -69,6 +69,9 @@ pub fn start(app: AppHandle, port: u16, token: String) -> tauri::async_runtime::
             .route("/api/brain/ask", post(brain_ask).get(brain_ask_result))
             .route("/api/brain/asks", get(brain_asks))
             .route("/api/brain/thread", get(brain_thread))
+            .route("/api/todos", get(todo_list).post(todo_add))
+            .route("/api/todos/{id}", axum::routing::delete(todo_remove))
+            .route("/api/todos/{id}/done", post(todo_done))
             .route("/api/log", post(phone_log))
             .route("/api/settings", get(get_settings).post(set_settings))
             .route("/api/meetings/{id}/generate", post(generate))
@@ -659,6 +662,36 @@ struct BrainIndexBody {
 async fn brain_index(State(ctx): State<Ctx>, Json(b): Json<BrainIndexBody>) -> ApiResult<usize> {
     let app = ctx.app.clone();
     tokio::task::spawn_blocking(move || crate::brain::start_index(&app, b.ids)).await.map_err(bad)?.map(Json).map_err(bad)
+}
+
+async fn todo_list(State(ctx): State<Ctx>) -> ApiResult<Vec<mahdar_brain::Todo>> {
+    crate::brain::todos(&ctx.app).map(Json).map_err(bad)
+}
+
+#[derive(Deserialize)]
+struct TodoBody {
+    text: String,
+    #[serde(default)]
+    owner: String,
+    #[serde(default)]
+    due_date: String,
+}
+
+async fn todo_add(State(ctx): State<Ctx>, Json(b): Json<TodoBody>) -> ApiResult<mahdar_brain::Todo> {
+    crate::brain::add_todo(&ctx.app, &b.text, &b.owner, &b.due_date).map(Json).map_err(bad)
+}
+
+#[derive(Deserialize)]
+struct DoneBody {
+    done: bool,
+}
+
+async fn todo_done(State(ctx): State<Ctx>, Path(id): Path<i64>, Json(b): Json<DoneBody>) -> ApiResult<mahdar_brain::Todo> {
+    crate::brain::set_todo_done(&ctx.app, id, b.done).map(Json).map_err(bad)
+}
+
+async fn todo_remove(State(ctx): State<Ctx>, Path(id): Path<i64>) -> ApiResult<bool> {
+    crate::brain::remove_todo(&ctx.app, id).map(|_| Json(true)).map_err(bad)
 }
 
 async fn brain_entities(State(ctx): State<Ctx>) -> ApiResult<Vec<mahdar_brain::EntityRow>> {

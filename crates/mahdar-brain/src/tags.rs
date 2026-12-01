@@ -39,6 +39,9 @@ pub struct TagItem {
     pub owner: String,
     #[serde(default)]
     pub due: String,
+    /// `due` as "YYYY-MM-DD" when it can be worked out from the meeting's date; else "".
+    #[serde(default)]
+    pub due_date: String,
     #[serde(default)]
     pub entities: Vec<String>,
     #[serde(default)]
@@ -130,7 +133,7 @@ pub fn prompt(title: &str, date: &str, transcript: &str, glossary: &str, known: 
 
 {{"entities": [{{"name": "...", "type": "person|org|initiative|topic", "aliases": ["..."], "role": "...", "summary": "...", "timestamps": ["mm:ss"]}}],
  "decisions": [{{"text": "...", "entities": ["entity name"], "timestamp": "mm:ss"}}],
- "actions": [{{"text": "...", "owner": "...", "due": "...", "entities": ["entity name"], "timestamp": "mm:ss"}}]}}
+ "actions": [{{"text": "...", "owner": "...", "due": "...", "due_date": "YYYY-MM-DD", "entities": ["entity name"], "timestamp": "mm:ss"}}]}}
 
 Rules:
 - entities: people who speak or are discussed (person); companies, regulators, departments, clients (org); named projects, initiatives, products, programmes (initiative); the main subjects discussed (topic, 3-8 of them, specific rather than generic).
@@ -139,6 +142,7 @@ Rules:
 - summary: 1-2 sentences on what was said by or about this entity in THIS meeting. Keep figures, limits, dates and names exact. Never invent.
 - timestamps: up to 5 [mm:ss] times from the transcript where it comes up.
 - decisions and actions: only ones actually made; owner and due exactly as stated, "" if not stated; entities = names from your entities list.
+- actions: text is a short instruction that makes sense on a to-do list on its own ("Send the revised pricing to the bank"). due_date: the due as a date, worked out from the meeting's date (e.g. "next Thursday", "end of the month"); "" when no due was stated or it can't be pinned to a day.
 - Write summaries and items in English.
 
 Meeting: {title} ({date})

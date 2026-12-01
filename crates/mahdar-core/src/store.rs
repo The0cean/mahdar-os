@@ -254,9 +254,15 @@ pub struct Settings {
     pub stealth_recording: bool,
     /// Record the laptop's own sound too (the other side of an online meeting), mixed with the
     /// microphone. Windows only.
-    #[serde(default)]
+    #[serde(default = "yes")]
     pub record_laptop: bool,
+    /// The one-time changes of defaults this file has had (see [`Store::load_settings`]).
+    #[serde(default)]
+    pub settings_rev: u32,
 }
+
+/// Bumped when a default changes in a way saved settings should follow once.
+pub const SETTINGS_REV: u32 = 1;
 
 impl Settings {
     /// The engine the Brain uses.
@@ -306,7 +312,8 @@ impl Settings {
             auto_update: true,
             auto_transcribe: true,
             stealth_recording: false,
-            record_laptop: false,
+            record_laptop: true,
+            settings_rev: SETTINGS_REV,
         }
     }
 }
@@ -497,6 +504,13 @@ impl Store {
         if s.diarizer_path.is_empty() {
             s.diarizer_path = self.root.join("models").join(crate::DIARIZER_FILE).to_string_lossy().into_owned();
         }
+        // Rev 1: the laptop's sound is recorded by default. It shipped off a day earlier
+        // (v0.2.4), so a saved "off" from before is the old default, not a choice. Applied once:
+        // the next save keeps the rev, and whatever is chosen after it.
+        if s.settings_rev < 1 {
+            s.record_laptop = true;
+        }
+        s.settings_rev = SETTINGS_REV;
         s
     }
 
@@ -646,6 +660,25 @@ mod tests {
         assert_eq!((s.local.temperature, s.local.context, s.local.autostart, s.local.timeout_min), (0.2, 65_536, true, 30));
         let partial: Settings = serde_json::from_str(&old.replace("}}", r#"},"local":{"temperature":0.5}}"#)).unwrap();
         assert_eq!((partial.local.temperature, partial.local.timeout_min), (0.5, 30));
+    }
+
+    #[test]
+    fn laptop_sound_turns_on_once_then_follows_the_choice() {
+        let root = temp_root();
+        let store = Store::new(root.clone()).unwrap();
+        assert!(store.load_settings().record_laptop, "first run");
+        // Saved by v0.2.4, where it was off by default.
+        let mut old = serde_json::to_value(Settings::defaults(&root)).unwrap();
+        old["record_laptop"] = false.into();
+        old.as_object_mut().unwrap().remove("settings_rev");
+        fs::write(root.join("settings.json"), serde_json::to_vec(&old).unwrap()).unwrap();
+        let mut s = store.load_settings();
+        assert!(s.record_laptop && s.settings_rev == SETTINGS_REV);
+        // Turned off after that: it stays off.
+        s.record_laptop = false;
+        store.save_settings(&s).unwrap();
+        assert!(!store.load_settings().record_laptop);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

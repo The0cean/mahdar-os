@@ -58,6 +58,12 @@ interface MentionRow { meeting_id: string; title: string; created: string; summa
 interface EntityPage { entity: EntityRow; mentions: MentionRow[] }
 interface Citation { n: number; meeting_id: string; title: string; start_s: number; speaker: string | null }
 interface AskRow { id: number; question: string; answer: string; citations: Citation[]; provider: string; scope: string; created: string; thread: number }
+interface Todo {
+  id: number; meeting_id: string; title: string; meeting_date: string; text: string; owner: string;
+  due: string; due_date: string; ts: number | null; done_at: string | null; created: string;
+}
+interface BriefMeeting { meeting_id: string; title: string; created: string; why: string }
+interface Brief { meetings: BriefMeeting[]; todos: Todo[] }
 interface LogLine { time: string; level: "INFO" | "WARN" | "ERROR"; source: string; msg: string }
 interface Monitor {
   version: string; pid: number; started: string; uptime_s: number; speech: string; speakers: string;
@@ -80,8 +86,8 @@ const LOCAL_MODEL = "gemma4-it:12b";
 let cursorModel = ""; // remembered (in localStorage) while another engine is selected
 
 /** "Cohere Transcribe Arabic · Q5_K_M" from the configured model file. */
-function speechModelName() {
-  const file = settings.model_path.split(/[\\/]/).pop() ?? "";
+function speechModelName(path = settings.model_path) {
+  const file = path.split(/[\\/]/).pop() ?? "";
   const quant = file.match(/-((?:Q\d\w*)|F16|BF16|F32)\.gguf$/i)?.[1];
   return file.toLowerCase().startsWith("cohere-transcribe-arabic") ? `Cohere Transcribe Arabic${quant ? ` · ${quant}` : ""}` : file || "speech model";
 }
@@ -164,6 +170,260 @@ function showView(name: string) {
   clearTimeout(monTimer);
   if (name === "monitor") loadMonitor();
   if (name === "brain") loadBrain();
+  if (name === "todo") { loadTodos(); refreshBrainStatus(); }
+}
+
+// ───────── dates ─────────
+/** "YYYY-MM-DD" of a local date. */
+const dayKey = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+/** A "YYYY-MM-DD" as a local date (midnight). */
+const fromDayKey = (k: string) => { const [y, m, d] = k.split("-").map(Number); return new Date(y, m - 1, d); };
+/** Whole days from today to `k` (negative: in the past). */
+const daysUntil = (k: string) => Math.round((fromDayKey(k).getTime() - fromDayKey(dayKey(new Date())).getTime()) / 86_400_000);
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+/** "Thu 05 Nov", with the year when it isn't this year. */
+function dayLabel(k: string) {
+  const d = fromDayKey(k);
+  return `${WEEKDAYS[d.getDay()]} ${pad(d.getDate())} ${MONTHS[d.getMonth()]}${d.getFullYear() === new Date().getFullYear() ? "" : ` ${d.getFullYear()}`}`;
+}
+/** The first day of the week where the user is (0 = Sunday), from the system's locale. */
+const WEEK_START = (() => {
+  try {
+    const l = new Intl.Locale(navigator.language) as Intl.Locale & { getWeekInfo?: () => { firstDay: number }; weekInfo?: { firstDay: number } };
+    return ((l.getWeekInfo?.() ?? l.weekInfo)?.firstDay ?? 7) % 7;
+  } catch { return 0; }
+})();
+
+// ───────── to-do ─────────
+let todos: Todo[] = [];
+let editingTodo: number | null = null;
+
+async function loadTodos() {
+  try { todos = await invoke<Todo[]>("todo_list"); } catch (e) { return toast(String(e), true); }
+  const open = todos.filter((t) => !t.done_at);
+  const late = open.filter((t) => t.due_date && daysUntil(t.due_date) < 0).length;
+  $("step-todo").textContent = `// 03 To-do${open.length ? ` · ${open.length}` : ""}`;
+  $("step-todo").title = late ? `${late} overdue` : "";
+  $("step-todo").classList.toggle("late", late > 0);
+  if ($("v-todo").classList.contains("active")) renderTodos();
+  if ($("v-library").classList.contains("active") && libMode === "calendar") renderCalendar();
+}
+
+/** When it's due, in words, with a class for overdue / soon. */
+function dueHtml(t: Todo) {
+  if (!t.due_date) return t.due ? `<span title="As said in the meeting">due: ${esc(t.due)}</span>` : "";
+  const n = daysUntil(t.due_date);
+  const said = t.due ? ` title="Said: ${esc(t.due)}"` : "";
+  if (t.done_at) return `<span${said}>was due ${dayLabel(t.due_date)}</span>`;
+  if (n < 0) return `<span class="late"${said}>overdue ${-n} day${n === -1 ? "" : "s"} · ${dayLabel(t.due_date)}</span>`;
+  if (n === 0) return `<span class="soon"${said}>due today</span>`;
+  if (n === 1) return `<span class="soon"${said}>due tomorrow</span>`;
+  return `<span${said}>due ${dayLabel(t.due_date)}</span>`;
+}
+
+function todoRow(t: Todo) {
+  if (editingTodo === t.id) {
+    return `<div class="td-row editing" data-id="${t.id}"><input type="checkbox" disabled ${t.done_at ? "checked" : ""}>
+      <div class="td-edit"><input class="e-text" dir="auto" value="${esc(t.text)}"><input class="e-owner" dir="auto" list="td-owners" placeholder="// who" value="${esc(t.owner)}"><input class="e-date" type="date" value="${esc(t.due_date)}"></div>
+      <div class="td-acts"><button class="hbtn accent e-save">SAVE</button><button class="hbtn e-cancel">CANCEL</button></div></div>`;
+  }
+  const src = t.meeting_id
+    ? `<span class="td-src" data-m="${esc(t.meeting_id)}" data-t="${t.ts ?? 0}" title="Open the meeting${t.ts !== null ? " where it was said" : ""}">${esc(shortTitle(t.title))} · ${t.meeting_date ? dayLabel(t.meeting_date.slice(0, 10)) : ""}${t.ts !== null ? ` · ${ts(t.ts)}` : ""}</span>`
+    : `<span>added by you</span>`;
+  return `<div class="td-row${t.done_at ? " done" : ""}" data-id="${t.id}">
+    <input type="checkbox" class="td-check" title="${t.done_at ? "Not done yet" : "Done"}" ${t.done_at ? "checked" : ""}>
+    <div><div class="td-text" dir="auto">${esc(t.text)}</div>
+      <div class="td-meta">${t.owner ? `<span class="who" dir="auto">${esc(t.owner)}</span>` : ""}${dueHtml(t)}${src}${t.done_at ? `<span>done ${dayLabel(dayKey(new Date(t.done_at)))}</span>` : ""}</div></div>
+    <div class="td-acts"><button class="hbtn td-ed" title="Edit">EDIT</button><button class="hbtn danger td-rm" title="Take it off the list">×</button></div>
+  </div>`;
+}
+
+function renderTodos() {
+  const filter = getFmt("td-filter") || "open";
+  const q = $<HTMLInputElement>("td-search").value.trim().toLowerCase();
+  // Owners, most to-dos first, for the filter and the "who" suggestions.
+  const count = new Map<string, number>();
+  for (const t of todos) if (t.owner) count.set(t.owner, (count.get(t.owner) ?? 0) + 1);
+  const owners = [...count.keys()].sort((a, b) => count.get(b)! - count.get(a)! || a.localeCompare(b));
+  const who = $<HTMLSelectElement>("td-who");
+  const picked = who.value;
+  who.innerHTML = `<option value="">Everyone</option>` + owners.map((o) => `<option value="${esc(o)}">${esc(o)}</option>`).join("");
+  who.value = owners.includes(picked) ? picked : "";
+  $("td-owners").innerHTML = owners.map((o) => `<option value="${esc(o)}">`).join("");
+
+  const shown = todos.filter((t) => (filter === "all" || (filter === "done") === !!t.done_at)
+    && (!who.value || t.owner === who.value)
+    && (!q || `${t.text} ${t.owner} ${t.title} ${t.due}`.toLowerCase().includes(q)));
+  const groups: [string, string, Todo[]][] = [];
+  const add = (name: string, cls: string, list: Todo[]) => { if (list.length) groups.push([name, cls, list]); };
+  const open = shown.filter((t) => !t.done_at);
+  add("Overdue", "late", open.filter((t) => t.due_date && daysUntil(t.due_date) < 0));
+  add("Today", "", open.filter((t) => t.due_date && daysUntil(t.due_date) === 0));
+  add("Next 7 days", "", open.filter((t) => t.due_date && daysUntil(t.due_date) > 0 && daysUntil(t.due_date) <= 7));
+  add("Later", "", open.filter((t) => t.due_date && daysUntil(t.due_date) > 7));
+  add("No due date", "", open.filter((t) => !t.due_date));
+  add("Done", "", shown.filter((t) => t.done_at).sort((a, b) => b.done_at!.localeCompare(a.done_at!)));
+  $("td-list").innerHTML = groups.length
+    ? groups.map(([name, cls, list]) => `<div class="td-group ${cls}">${name}<span class="n">${list.length}</span></div>${list.map(todoRow).join("")}`).join("")
+    : `<div class="td-empty">${q || who.value ? "// no matches" : filter === "done" ? "// nothing ticked off yet" : todos.length ? "// all done" : "// no to-dos yet: action items from your meetings appear here, or add one above"}</div>`;
+  wireTodos();
+  renderTodoNote();
+}
+
+/** Where the to-dos come from, and the meetings not read for them yet. */
+function renderTodoNote() {
+  const s = brainStatus;
+  const lines: string[] = [];
+  if (s) {
+    const unread = Object.values(s.states).filter((v) => v === "not_indexed" || v === "out_of_date" || v === "untagged").length;
+    if (s.busy) lines.push(`<span>// reading meetings for the Brain: their action items appear here as each one is done</span>`);
+    else if (unread) {
+      lines.push(`<span>// ${unread} meeting${unread === 1 ? " hasn't" : "s haven't"} been read for action items yet (the Brain does it, with ${esc(brainEngineName())})</span>`);
+      lines.push(`<button class="hbtn accent" id="td-read">READ ${unread === 1 ? "IT" : "THEM"} NOW</button>`);
+    }
+  }
+  if (!settings.auto_index) lines.push(`<span>// to read every new meeting by itself: Settings → Automation → A3</span>`);
+  lines.push(`<span>// ticking off, editing and removing stick, also when a meeting is read again</span>`);
+  $("td-note").innerHTML = lines.join("");
+  document.getElementById("td-read")?.addEventListener("click", () => indexBrain(null));
+}
+
+function wireTodos() {
+  $("td-list").querySelectorAll<HTMLElement>(".td-row").forEach((row) => {
+    const id = Number(row.dataset.id);
+    const t = todos.find((x) => x.id === id)!;
+    row.querySelector<HTMLInputElement>(".td-check")?.addEventListener("change", async (e) => {
+      const done = (e.target as HTMLInputElement).checked;
+      try { await invoke("todo_done", { id, done }); } catch (err) { toast(String(err), true); }
+      if (done) toast(`Done: ${t.text}`);
+    });
+    row.querySelector(".td-ed")?.addEventListener("click", () => { editingTodo = id; renderTodos(); row.ownerDocument.querySelector<HTMLInputElement>(`.td-row[data-id="${id}"] .e-text`)?.focus(); });
+    row.querySelector(".td-rm")?.addEventListener("click", async () => {
+      if (t.meeting_id && !(await askDialog(`Take “${t.text}” off the list? It won't come back when the meeting is read again.`, { kind: "warning", okLabel: "REMOVE", cancelLabel: "Cancel" }))) return;
+      try { await invoke("todo_remove", { id }); } catch (e) { toast(String(e), true); }
+    });
+    const src = row.querySelector<HTMLElement>(".td-src");
+    if (src) src.onclick = () => openAt(src.dataset.m!, Number(src.dataset.t));
+    const save = async () => {
+      const v = (c: string) => row.querySelector<HTMLInputElement>(c)!.value;
+      try {
+        await invoke("todo_edit", { id, text: v(".e-text"), owner: v(".e-owner"), dueDate: v(".e-date") });
+        editingTodo = null;
+      } catch (e) { toast(String(e), true); }
+    };
+    const cancel = () => { editingTodo = null; renderTodos(); };
+    row.querySelector(".e-save")?.addEventListener("click", save);
+    row.querySelector(".e-cancel")?.addEventListener("click", cancel);
+    row.querySelectorAll<HTMLInputElement>(".td-edit input").forEach((i) => (i.onkeydown = (e) => {
+      if (e.key === "Enter") { e.preventDefault(); save(); }
+      if (e.key === "Escape") { e.preventDefault(); cancel(); }
+    }));
+  });
+}
+
+async function addTodo() {
+  const text = $<HTMLInputElement>("td-text");
+  if (!text.value.trim()) return text.focus();
+  try {
+    await invoke("todo_add", { text: text.value, owner: $<HTMLInputElement>("td-owner").value, dueDate: $<HTMLInputElement>("td-date").value });
+    text.value = "";
+    $<HTMLInputElement>("td-date").value = "";
+    text.focus();
+  } catch (e) { toast(String(e), true); }
+}
+
+// ───────── since last time ─────────
+let briefSeq = 0, briefTimer = 0;
+/** The brief for `title` into `el`, once typing pauses. */
+function briefSoon(title: string, el: "brief" | "rec-brief") {
+  clearTimeout(briefTimer);
+  briefTimer = window.setTimeout(() => showBrief(title, el), 350);
+}
+/** Earlier meetings on the same subject and what is still open from them. In the recording card
+ *  the to-dos can be ticked off as they come up; the Library's also links to the last meeting. */
+async function showBrief(title: string, elId: "brief" | "rec-brief") {
+  const seq = ++briefSeq;
+  let b: Brief = { meetings: [], todos: [] };
+  if (title.trim()) {
+    try { b = await invoke<Brief>("brain_brief", { title, exclude: elId === "rec-brief" ? recId || null : null }); } catch { /* no Brain yet: no brief */ }
+  }
+  if (seq !== briefSeq) return;
+  const el = $(elId);
+  el.classList.toggle("hidden", !b.meetings.length);
+  if (!b.meetings.length) { el.innerHTML = ""; return; }
+  const [last, ...earlier] = b.meetings;
+  const n = b.todos.length;
+  const shown = b.todos.slice(0, 6);
+  const name = elId === "brief" ? `<span class="brief-m" data-m="${esc(last.meeting_id)}" title="Open it" dir="auto">${esc(last.title)}</span>` : `<span dir="auto">${esc(last.title)}</span>`;
+  el.innerHTML = `<div class="brief-head">// since last time: ${name} · ${dayLabel(dayKey(new Date(last.created)))}${
+    earlier.length ? ` <span title="${esc(earlier.map((m) => `${m.title} · ${dayLabel(dayKey(new Date(m.created)))}`).join("\n"))}">+ ${earlier.length} earlier</span>` : ""
+  } · ${n ? `${n} still open` : "nothing left open"}</div>` +
+    shown.map((t) => `<label class="brief-t"><input type="checkbox" data-id="${t.id}" title="Done"><span class="tx" dir="auto">${esc(t.text)}</span>${t.owner ? `<span class="who" dir="auto">${esc(t.owner)}</span>` : ""}${dueHtml(t) ? `<span class="due">${dueHtml(t)}</span>` : ""}</label>`).join("") +
+    (n > shown.length ? `<a class="brief-more">+ ${n - shown.length} more in 03 To-do</a>` : "");
+  el.querySelector<HTMLElement>(".brief-m")?.addEventListener("click", () => openMeeting(last.meeting_id));
+  el.querySelector<HTMLElement>(".brief-more")?.addEventListener("click", () => { if (!recId) showView("todo"); });
+  el.querySelectorAll<HTMLInputElement>("input[type=checkbox]").forEach((c) => (c.onchange = async () => {
+    try { await invoke("todo_done", { id: Number(c.dataset.id), done: c.checked }); } catch (e) { toast(String(e), true); }
+  }));
+}
+
+// ───────── calendar ─────────
+let libMode: "list" | "calendar" = store.get("libMode") === "calendar" ? "calendar" : "list";
+let calMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
+
+function setLibMode(mode: "list" | "calendar") {
+  libMode = mode;
+  store.set("libMode", mode);
+  setFmt("lib-mode", mode);
+  $("cal").classList.toggle("hidden", mode !== "calendar");
+  $("lib-table").classList.toggle("hidden", mode === "calendar");
+  if (mode === "calendar") { selected.clear(); renderJoinBar(); renderCalendar(); }
+}
+
+function renderCalendar() {
+  const first = calMonth;
+  $("cal-month").textContent = `${first.toLocaleString("en", { month: "long" })} ${first.getFullYear()}`;
+  const lead = (first.getDay() - WEEK_START + 7) % 7;
+  const daysIn = new Date(first.getFullYear(), first.getMonth() + 1, 0).getDate();
+  const weeks = Math.ceil((lead + daysIn) / 7);
+  const start = new Date(first.getFullYear(), first.getMonth(), 1 - lead);
+  const q = $<HTMLInputElement>("search").value.trim().toLowerCase();
+  const byDay = new Map<string, MeetingSummary[]>();
+  for (const m of meetings) {
+    if (!!m.archived !== showArchived || (q && !m.title.toLowerCase().includes(q))) continue;
+    const k = dayKey(new Date(m.created));
+    byDay.set(k, [...(byDay.get(k) ?? []), m]);
+  }
+  const due = new Map<string, Todo[]>();
+  for (const t of todos) if (t.due_date && (!q || t.text.toLowerCase().includes(q))) due.set(t.due_date, [...(due.get(t.due_date) ?? []), t]);
+  const today = dayKey(new Date());
+  let html = Array.from({ length: 7 }, (_, i) => `<div class="cal-wd">${WEEKDAYS[(WEEK_START + i) % 7]}</div>`).join("");
+  for (let i = 0; i < weeks * 7; i++) {
+    const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i);
+    const k = dayKey(d);
+    const ms = (byDay.get(k) ?? []).sort((a, b) => a.created.localeCompare(b.created));
+    const ts_ = due.get(k) ?? [];
+    html += `<div class="cal-day${d.getMonth() !== first.getMonth() ? " other" : ""}${k === today ? " today" : ""}"><span class="cal-num">${d.getDate()}</span>
+      ${ms.map((m) => {
+        const c = new Date(m.created);
+        return `<button class="cal-m${m.status === "recording" || m.status === "transcribing" ? " live" : ""}" data-id="${m.id}" title="${esc(m.title)} · ${pad(c.getHours())}:${pad(c.getMinutes())}${m.duration_s ? ` · ${ts(m.duration_s)}` : ""}" dir="auto"><span class="tm">${pad(c.getHours())}:${pad(c.getMinutes())}</span>${esc(m.title)}</button>`;
+      }).join("")}
+      ${ts_.map((t) => `<button class="cal-t${t.done_at ? " done" : daysUntil(k) < 0 ? " late" : ""}" data-tid="${t.id}" title="${esc(t.text)}${t.owner ? ` · ${esc(t.owner)}` : ""}${t.title ? ` · from ${esc(t.title)}` : ""}" dir="auto">${t.done_at ? "☑" : "☐"} ${esc(t.text)}</button>`).join("")}
+    </div>`;
+  }
+  $("cal-grid").innerHTML = html;
+  $("cal-grid").querySelectorAll<HTMLButtonElement>(".cal-m").forEach((b) => (b.onclick = () => openMeeting(b.dataset.id!)));
+  $("cal-grid").querySelectorAll<HTMLButtonElement>(".cal-t").forEach((b) => (b.onclick = () => {
+    const t = todos.find((x) => x.id === Number(b.dataset.tid));
+    if (t?.meeting_id) openAt(t.meeting_id, t.ts ?? 0);
+    else showView("todo");
+  }));
+}
+
+function shiftMonth(n: number) {
+  calMonth = n === 0 ? new Date(new Date().getFullYear(), new Date().getMonth(), 1) : new Date(calMonth.getFullYear(), calMonth.getMonth() + n, 1);
+  renderCalendar();
 }
 
 // ───────── brain ─────────
@@ -182,6 +442,7 @@ async function refreshBrainStatus() {
   try { brainStatus = await invoke<BrainStatus>("brain_status"); } catch (e) { toast(String(e), true); }
   renderBrainStatus();
   if (current) renderBrainButton();
+  if ($("v-todo").classList.contains("active")) renderTodoNote();
 }
 function brainEngineValue() {
   const p = settings.brain_provider;
@@ -575,6 +836,7 @@ function renderLibrary() {
     };
   });
   renderJoinBar();
+  if (libMode === "calendar") renderCalendar();
 
   const warn: string[] = [];
   if (!status.model_present) warn.push("// speech model missing: click DOWNLOAD under System (2.4 GB, one time)");
@@ -686,6 +948,8 @@ async function startRecording() {
   const quiet = settings.stealth_recording;
   try { recId = await invoke<string>("start_recording", { title, stealth: quiet }); } catch (e) { return toast(String(e), true); }
   $<HTMLInputElement>("rec-title").value = title;
+  $("brief").classList.add("hidden");
+  showBrief(title, "rec-brief");
   recElapsed = 0;
   recHealth = { paused: false, now: [], past: [] };
   setStealth(quiet, false);
@@ -694,13 +958,14 @@ async function startRecording() {
   $("rec-overlay").classList.remove("hidden");
   $("rec-notes").focus();
   recTimer = window.setInterval(async () => {
-    const r = await invoke<{ level: number; seconds: number; gaps: Gap[]; paused: boolean; laptop: "off" | "on" | "unavailable"; laptop_level: number } | null>("recording_level");
+    const r = await invoke<{ level: number; seconds: number; gaps: Gap[]; paused: boolean; laptop: "off" | "on" | "unavailable"; laptop_level: number; echo: boolean } | null>("recording_level");
     if (!r) return;
     recElapsed = r.seconds;
     $("rec-time").textContent = ts(r.seconds);
     $("rec-level").style.width = `${Math.min(100, Math.sqrt(r.level) * 100)}%`;
     $("rec-laptop").classList.toggle("hidden", r.laptop !== "on");
     $("rec-laptop-off").classList.toggle("hidden", r.laptop !== "unavailable" || r.paused);
+    $("rec-echo").classList.toggle("hidden", !r.echo || r.laptop !== "on" || r.paused);
     $("rec-laptop-level").style.width = `${Math.min(100, Math.sqrt(r.laptop_level) * 100)}%`;
     if (r.paused !== recPaused) showPaused(r.paused);
     $("rec-gaps").innerHTML = r.gaps.filter((g) => (g.kind ?? "lost") === "lost").map((g) => `⚠ ${gapText(g)} at ${ts(g.at_s)}. Recording continued.`).join("<br>");
@@ -745,6 +1010,8 @@ function recLabels() {
   $("btn-pause").title = stealth ? (p ? "Resume" : "Pause") : "Pause: the microphone turns off until you resume";
   $("btn-stop").textContent = stealth ? "Done" : settings.auto_transcribe ? "STOP & TRANSCRIBE" : "STOP & SAVE";
   $("btn-stop").title = stealth ? "Stop recording" + (settings.auto_transcribe ? " and transcribe" : "") : "";
+  $("btn-mark").textContent = stealth ? "★" : "★ MARK";
+  $("btn-mark").title = stealth ? "Star a line (Ctrl+B)" : "Mark this moment as important (Ctrl+B), then type why: the minutes give it weight";
   $("btn-stealth").textContent = stealth ? "◐" : "◐ STEALTH";
   $("btn-stealth").title = stealth ? "Show the recording · Ctrl+Shift+H" : "Stealth: a plain notes page, nothing about recording on screen or on the taskbar · Ctrl+Shift+H";
   $<HTMLTextAreaElement>("rec-notes").placeholder = stealth ? "Notes" : "// type as you go: each new line gets the recording time";
@@ -805,6 +1072,25 @@ function trackStamps() {
     lineStamps[line] ??= `[${ts(recElapsed)}]`;
   }
 }
+/** ★ MARK: a new note line at this moment, flagged as important; the caret waits after it for why. */
+function markMoment() {
+  const box = $<HTMLTextAreaElement>("rec-notes");
+  const before = box.value.replace(/\s+$/, "");
+  const n = before ? before.split("\n").length : 0;
+  const stamp = `[${ts(recElapsed)}]`;
+  if (stealth) {
+    // The stamp stays out of sight, on the new line.
+    box.value = `${before ? before + "\n" : ""}★ `;
+    lineStamps = [...lineStamps.slice(0, n), ...Array(Math.max(0, n - lineStamps.length)).fill(null), stamp];
+    shownLines = box.value.split("\n");
+  } else {
+    box.value = `${before ? before + "\n" : ""}${stamp} ★ `;
+  }
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
+  box.scrollTop = box.scrollHeight;
+  saveRecNotesSoon();
+}
 async function togglePause() {
   const paused = !recPaused;
   showPaused(paused); // the poll confirms it
@@ -842,6 +1128,8 @@ async function stopRecording() {
     const id = await invoke<string>("stop_recording", { title: $<HTMLInputElement>("rec-title").value, notes: text });
     $<HTMLInputElement>("rec-title-quick").value = "";
     notes.value = "";
+    showBrief("", "rec-brief");
+    showBrief("", "brief");
     setStealth(false, false);
     await openMeeting(id);
   } catch (e) { toast(String(e), true); }
@@ -1001,7 +1289,7 @@ function renderControls() {
     : p.kind === "cursor_cli"
       ? "// cloud: the transcript is sent to Cursor via your Cursor login"
       : p.kind === "claude_api"
-        ? "// cloud: the transcript is sent to Anthropic with your API key (billed to your credits; see // 04 Monitor)"
+        ? "// cloud: the transcript is sent to Anthropic with your API key (billed to your credits; see // 05 Monitor)"
         : "// cloud: the transcript is sent to Anthropic via your Claude Code login";
   if (m.notes.trim()) note.innerHTML += "<br>// your notes are included";
 }
@@ -1383,7 +1671,7 @@ function renderMarks() {
     const busy = filling.has(`${m.id}\n${k.line}`);
     const lines = open ? m.chunks.filter((c) => c.end_s > k.t - PEEK_S && c.start_s < k.t + PEEK_S && cleanText(c.text)) : [];
     const peek = !open ? "" : `<div class="n-peek">${lines.map((c) => `<div class="n-pline${c.start_s <= k.t && k.t < c.end_s ? " at" : ""}"><button class="stamp" data-t="${c.start_s}">${ts(c.start_s)}</button><span dir="auto">${c.speaker ? `<b>${esc(spkName(m, c.speaker))}:</b> ` : ""}${esc(cleanText(c.text))}</span></div>`).join("") || `<div class="res-empty">// nothing transcribed around ${ts(k.t)}</div>`}</div>`;
-    return `<div class="n-mark${k.gap ? " gap" : ""}" data-i="${i}">
+    return `<div class="n-mark${k.gap ? " gap" : k.line.includes("★") ? " star" : ""}" data-i="${i}">
       <div class="n-mark-head"><button class="n-ts" data-t="${k.t}" title="Play from here">${ts(k.t)}</button><span class="n-text" dir="auto">${esc(k.line.trim())}</span></div>
       ${k.answer ? `<div class="n-answer md" dir="auto">↳ ${linkTimestamps(marked.parseInline(k.answer) as string)}</div>` : ""}
       <div class="n-acts"><button class="hbtn n-peek-btn">${open ? "HIDE TRANSCRIPT" : "TRANSCRIPT"}</button><button class="hbtn${k.gap && !k.answer ? " accent" : ""} n-fill" ${ready && !busy ? "" : "disabled"}>${busy ? "FILLING IN…" : k.answer ? "FILL IN AGAIN" : "FILL IN"}</button></div>
@@ -1786,6 +2074,7 @@ async function renderSettings() {
   $<HTMLInputElement>("s-watch").value = settings.watch_folder ?? "";
   $<HTMLTextAreaElement>("s-glossary").value = settings.glossary ?? "";
   $<HTMLInputElement>("s-model").value = settings.model_path;
+  renderSpeechModels().catch((e) => toast(String(e), true));
   setFmt("s-backend", settings.backend);
   setFmt("s-language", settings.language);
   const p = settings.provider;
@@ -1818,13 +2107,93 @@ async function renderSettings() {
   setFmt("s-local-autostart", settings.local.autostart ? "on" : "off");
   setFmt("s-auto-update", settings.auto_update ? "on" : "off");
   renderCustomTemplates();
-  $("s-data-dir").textContent = `// data: ${status.data_dir}`;
+  renderStorage();
+  listLocalModels();
   markSettingsDirty(false);
   // Slow lookups (Credential Manager, network adapters, Tailscale) fill in when they answer,
   // so the page shows at once.
   renderApiKey().catch((e) => toast(String(e), true));
   renderRemote().catch((e) => toast(String(e), true));
   invoke<UpdateInfo>("update_status").then((u) => { upd = u; renderUpdate(); }).catch(() => { /* shown on the next check */ });
+}
+
+// ───────── storage and model pickers ─────────
+interface Place { key: string; label: string; path: string; bytes: number; detail: string; exists: boolean; file: boolean }
+const size = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e6 ? `${Math.round(b / 1e6)} MB` : b >= 1e3 ? `${Math.round(b / 1e3)} KB` : `${b} B`);
+const openPlace = (key: string) => invoke("open_place", { key }).catch((e) => toast(String(e), true));
+
+/** Settings → Storage: every place Mahdar keeps something, with its path and size. */
+async function renderStorage() {
+  const box = $("storage");
+  let places: Place[];
+  try { places = await invoke<Place[]>("storage_info"); } catch (e) { box.innerHTML = `<div class="field-note warn">// ${esc(String(e))}</div>`; return; }
+  box.innerHTML = places.map((p) => `<div class="st-row${p.key === "data" ? " st-top" : ""}">
+    <div class="st-info"><div class="st-name">${esc(p.label)}</div><div class="st-path" title="${esc(p.path)}">${esc(p.path)}</div></div>
+    <div class="st-size">${p.exists ? size(p.bytes) : "not there yet"}${p.exists && p.detail ? `<span>${esc(p.detail)}</span>` : ""}</div>
+    <div class="st-acts"><button class="hbtn" data-open="${esc(p.key)}" title="${p.file ? "Show the file in File Explorer" : "Open the folder in File Explorer"}">OPEN</button><button class="hbtn" data-copy="${esc(p.path)}" title="Copy the path">COPY</button></div>
+  </div>`).join("");
+  box.querySelectorAll<HTMLButtonElement>("[data-open]").forEach((b) => (b.onclick = () => openPlace(b.dataset.open!)));
+  box.querySelectorAll<HTMLButtonElement>("[data-copy]").forEach((b) => (b.onclick = async () => { await navigator.clipboard.writeText(b.dataset.copy!); toast("Path copied"); }));
+}
+
+/** T1: the speech models found, by name and size; the full path of the chosen one under it. */
+async function renderSpeechModels() {
+  const list = await invoke<{ path: string; bytes: number }[]>("speech_models");
+  const cur = $<HTMLInputElement>("s-model").value;
+  if (!list.some((m) => m.path === cur)) list.push({ path: cur, bytes: 0 });
+  $("s-model-pick").innerHTML = list.map((m) => `<option value="${esc(m.path)}">${esc(speechModelName(m.path))}${m.bytes ? ` · ${size(m.bytes)}` : " · not downloaded"}</option>`).join("");
+  $<HTMLSelectElement>("s-model-pick").value = cur;
+  showModelPath();
+}
+function showModelPath() {
+  const v = $<HTMLInputElement>("s-model").value;
+  $("s-model-path").textContent = `// ${v}${v !== settings.model_path ? " · press SAVE SETTINGS to use it" : ""}`;
+}
+function pickSpeechModel(path: string) {
+  $<HTMLInputElement>("s-model").value = path;
+  const sel = $<HTMLSelectElement>("s-model-pick");
+  if (![...sel.options].some((o) => o.value === path)) sel.add(new Option(`${speechModelName(path)} · ${path.split(/[\\/]/).slice(-2, -1)[0] ?? ""}`, path));
+  sel.value = path;
+  showModelPath();
+  markSettingsDirty();
+}
+
+/** W6: the models the local server at W5 offers, as buttons to pick from. */
+let localListSeq = 0;
+async function listLocalModels() {
+  const seq = ++localListSeq;
+  const url = $<HTMLInputElement>("s-local-url").value.trim() || LOCAL_URL;
+  const note = $("s-local-models-note");
+  note.textContent = `// asking ${url} for its models…`;
+  try {
+    const ids = await invoke<string[]>("local_models", { baseUrl: url });
+    if (seq !== localListSeq) return;
+    const cur = $<HTMLInputElement>("s-local-model").value.trim();
+    note.innerHTML = ids.length
+      ? `<span>// on the server · click one to use it${cur && !ids.includes(cur) ? ` · “${esc(cur)}” isn't one of them` : ""}</span><div class="model-chips">${ids.map((i) => `<button class="hbtn${i === cur ? " on" : ""}" data-m="${esc(i)}">${esc(i)}</button>`).join("")}</div>`
+      : "// the server answers but lists no models";
+    note.querySelectorAll<HTMLButtonElement>("[data-m]").forEach((b) => (b.onclick = () => {
+      $<HTMLInputElement>("s-local-model").value = b.dataset.m!;
+      markSettingsDirty();
+      listLocalModels();
+    }));
+  } catch {
+    if (seq !== localListSeq) return;
+    note.textContent = `// nothing answers at ${url} right now: start the local server (or turn on W10, then write something once) to pick from its models, or type a name`;
+  }
+}
+
+function wireStoragePickers() {
+  $("s-model-pick").onchange = () => pickSpeechModel($<HTMLSelectElement>("s-model-pick").value);
+  $("btn-model-browse").onclick = async () => {
+    const cur = $<HTMLInputElement>("s-model").value;
+    const f = await open({ multiple: false, defaultPath: cur.replace(/[\\/][^\\/]*$/, "") || undefined, filters: [{ name: "Speech model (GGUF)", extensions: ["gguf"] }] });
+    if (typeof f === "string") pickSpeechModel(f);
+  };
+  $("btn-model-show").onclick = () => openPlace($<HTMLInputElement>("s-model").value === settings.model_path ? "speech" : "models");
+  $("btn-local-list").onclick = listLocalModels;
+  $("s-local-url").addEventListener("change", listLocalModels);
+  $("s-local-model").addEventListener("change", listLocalModels);
 }
 
 function markSettingsDirty(dirty = true) {
@@ -1840,6 +2209,7 @@ function initSettingsNav() {
   const mark = (id: string) => links.forEach((a) => a.classList.toggle("on", a.dataset.to === id));
   // Scroll only the settings pane (scrollIntoView would also shift the window).
   links.forEach((a) => (a.onclick = () => { box.scrollTo({ top: $(a.dataset.to!).offsetTop - 32, behavior: "smooth" }); mark(a.dataset.to!); }));
+  document.querySelectorAll<HTMLElement>("[data-goto]").forEach((a) => (a.onclick = () => box.scrollTo({ top: $(a.dataset.goto!).offsetTop - 32, behavior: "smooth" })));
   box.addEventListener("scroll", () => {
     const top = box.getBoundingClientRect().top + 40;
     let cur = links[0].dataset.to!;
@@ -1990,6 +2360,7 @@ async function exportAs(what: string) {
         setTimeout(() => window.print(), 50);
         break;
       }
+      case "folder": await openPlace(`meeting:${m.id}`); break;
       case "audio": {
         const path = await saveAs(m.title, "wav", "Audio");
         if (path) { toast("Saving audio…"); await invoke("export_audio", { id: m.id, path }); toast("Saved audio"); }
@@ -2058,6 +2429,8 @@ async function init() {
     }
   });
   $("btn-record").onclick = startRecording;
+  $("rec-title-quick").addEventListener("input", (e) => briefSoon((e.target as HTMLInputElement).value, "brief"));
+  $("rec-title").addEventListener("input", (e) => briefSoon((e.target as HTMLInputElement).value, "rec-brief"));
   showLaptopToggle();
   $("btn-laptop").onclick = async () => {
     settings.record_laptop = !settings.record_laptop;
@@ -2161,11 +2534,16 @@ async function init() {
   };
   $("btn-pause").onclick = togglePause;
   $("btn-stealth").onclick = () => { setStealth(!stealth); $("rec-notes").focus(); };
+  $("btn-mark").onclick = markMoment;
   $("rec-quiet").onclick = () => { if (recHealth.now.length + recHealth.past.length) { setStealth(false); $("rec-notes").focus(); } };
   document.addEventListener("keydown", (e) => {
     if (e.ctrlKey && e.shiftKey && e.code === "KeyH" && !$("rec-overlay").classList.contains("hidden")) {
       e.preventDefault();
       setStealth(!stealth);
+    }
+    if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === "KeyB" && !$("rec-overlay").classList.contains("hidden")) {
+      e.preventDefault();
+      markMoment();
     }
   });
   $("btn-trim").onclick = openTrim;
@@ -2181,6 +2559,20 @@ async function init() {
   };
   $("btn-join-clear").onclick = () => { selected.clear(); renderLibrary(); };
   wireResultButtons();
+
+  // to-do and calendar
+  $("td-add").onclick = addTodo;
+  ["td-text", "td-owner", "td-date"].forEach((id) => ($(id).onkeydown = (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); addTodo(); } }));
+  $("td-filter").addEventListener("click", () => setTimeout(renderTodos));
+  $("td-who").onchange = renderTodos;
+  $("td-search").oninput = renderTodos;
+  $("lib-mode").addEventListener("click", () => setTimeout(() => setLibMode(getFmt("lib-mode") === "calendar" ? "calendar" : "list")));
+  $("cal-prev").onclick = () => shiftMonth(-1);
+  $("cal-next").onclick = () => shiftMonth(1);
+  $("cal-today").onclick = () => shiftMonth(0);
+  setLibMode(libMode);
+  loadTodos();
+  await listen("todos-updated", loadTodos);
 
   // player
   const a = audio();
@@ -2247,8 +2639,7 @@ async function init() {
   refreshBrainStatus();
   $("mon-search").oninput = renderMonitor;
   $("btn-log-folder").onclick = () => invoke("open_log_folder").catch((e) => toast(String(e), true));
-  $("btn-log-folder-s").onclick = () => invoke("open_log_folder").catch((e) => toast(String(e), true));
-  $("btn-data-folder").onclick = () => invoke("open_data_folder").catch((e) => toast(String(e), true));
+  wireStoragePickers();
   initSettingsNav();
   $("upd-tag").onclick = installUpdate;
   $("btn-upd-install").onclick = installUpdate;
@@ -2277,6 +2668,7 @@ async function init() {
     if (upd.state === "ready" && was !== "ready") toast(`Mahdar v${upd.version} is ready · RESTART to update`);
   });
   await listen("brain-updated", async () => {
+    loadTodos(); // tagging adds a meeting's action items
     await refreshBrainStatus();
     if (!brainStatus?.busy) progress.delete("brain-index");
     renderBrainStatus();

@@ -15,6 +15,8 @@ pub mod ask;
 pub mod embed;
 pub mod tags;
 pub mod text;
+pub mod todos;
+pub mod brief;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -26,6 +28,8 @@ use serde::Serialize;
 
 pub use tags::{DocTags, Entity};
 pub use text::{Line, Passage};
+pub use todos::Todo;
+pub use brief::{Brief, BriefMeeting};
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meetings_indexed (
@@ -64,6 +68,8 @@ fn migrate(c: &Connection) -> Result<()> {
         c.execute_batch("ALTER TABLE passages ADD COLUMN embed_model TEXT;")?;
         c.execute("UPDATE passages SET embed_model = ?1 WHERE embedding IS NOT NULL", [embed::LEGACY_MODEL_ID])?;
     }
+    c.execute_batch(todos::SCHEMA)?;
+    todos::backfill(c, &now())?;
     Ok(())
 }
 
@@ -167,7 +173,7 @@ pub struct Brain {
     conn: Mutex<Connection>,
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     chrono::Local::now().to_rfc3339()
 }
 
@@ -186,6 +192,7 @@ impl Brain {
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Brain { conn: Mutex::new(conn) })
     }
 
@@ -275,6 +282,7 @@ impl Brain {
         let tx = c.transaction()?;
         remove_rows(&tx, doc_id)?;
         tx.execute("DELETE FROM meetings_indexed WHERE meeting_id = ?1", [doc_id])?;
+        todos::remove_meeting(&tx, doc_id)?;
         tx.execute("DELETE FROM entities WHERE key NOT IN (SELECT entity_key FROM mentions)", [])?;
         tx.commit()?;
         Ok(())
@@ -362,6 +370,7 @@ impl Brain {
                 )?;
             }
         }
+        todos::sync(&tx, doc_id, &t.actions, &now())?;
         tx.execute("UPDATE meetings_indexed SET tagged = 1, tag_error = NULL WHERE meeting_id = ?1", [doc_id])?;
         tx.execute("DELETE FROM entities WHERE key NOT IN (SELECT entity_key FROM mentions)", [])?;
         tx.commit()?;
@@ -695,7 +704,7 @@ mod tests {
                 TagEntity { name: "Person One".into(), kind: "person".into(), aliases: vec!["الشخص".into()], summary: "Asked for a budget of 5.".into(), timestamps: vec!["01:10".into()], ..Default::default() },
                 TagEntity { name: "Org One".into(), kind: "company".into(), summary: "Requested a budget.".into(), ..Default::default() },
             ],
-            actions: vec![TagItem { text: "Send report".into(), owner: "Person One".into(), due: "Thursday".into(), entities: vec!["Org One".into()], timestamp: "02:00".into() }],
+            actions: vec![TagItem { text: "Send report".into(), owner: "Person One".into(), due: "Thursday".into(), due_date: String::new(), entities: vec!["Org One".into()], timestamp: "02:00".into() }],
             ..Default::default()
         };
         b.set_tags("m1", &t1).unwrap();

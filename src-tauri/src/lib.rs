@@ -369,6 +369,176 @@ fn open_log_folder(state: State<AppState>) -> CmdResult<()> {
     Ok(())
 }
 
+// ---------- storage: where everything is ----------
+
+/// One place Mahdar keeps something, for Settings → Storage.
+#[derive(Serialize)]
+struct Place {
+    key: String,
+    label: String,
+    path: String,
+    /// Bytes on disk (a folder: everything in it).
+    bytes: u64,
+    /// e.g. "34 meetings"
+    detail: String,
+    exists: bool,
+    /// A file (OPEN shows it in its folder) rather than a folder.
+    file: bool,
+}
+
+/// Bytes and files under `p` (a file: itself).
+fn disk_use(p: &Path) -> (u64, usize) {
+    let Ok(meta) = std::fs::symlink_metadata(p) else { return (0, 0) };
+    if meta.is_file() {
+        return (meta.len(), 1);
+    }
+    if !meta.is_dir() {
+        return (0, 0);
+    }
+    let mut total = (0, 0);
+    for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
+        let (b, n) = disk_use(&e.path());
+        total.0 += b;
+        total.1 += n;
+    }
+    total
+}
+
+/// Where a place is, from its key. Only these (and a meeting's own folder) can be opened.
+fn place_path(state: &AppState, key: &str) -> Option<PathBuf> {
+    let root = state.store.root();
+    let s = state.store.load_settings();
+    Some(match key {
+        "data" => root.to_path_buf(),
+        "meetings" => root.join("meetings"),
+        "models" => root.join("models"),
+        "speech" => PathBuf::from(&s.model_path),
+        "diarizer" => PathBuf::from(&s.diarizer_path),
+        "search" => mahdar_brain::embed::model_dir(&root.join("models")),
+        "brain" => root.join("brain.db"),
+        "settings" => root.join("settings.json"),
+        "logs" => log::log_dir(root),
+        "watch" => PathBuf::from(s.watch_folder?),
+        _ => {
+            let id = key.strip_prefix("meeting:")?;
+            mahdar_core::store::valid_id(id).then(|| state.store.meeting_dir(id))?
+        }
+    })
+}
+
+fn places(state: &AppState) -> Vec<Place> {
+    let s = state.store.load_settings();
+    let meetings = state.store.list_meetings().map(|m| m.len()).unwrap_or(0);
+    let mut keys: Vec<(&str, &str)> = vec![
+        ("data", "All of Mahdar's data"),
+        ("meetings", "Meetings: audio, transcripts, notes, outputs, chats"),
+        ("models", "Models folder: speech, speakers, Brain search"),
+        ("speech", "Speech model in use"),
+        ("diarizer", "Speaker model"),
+        ("search", "Brain search model"),
+        ("brain", "Brain index: search, people and topics, to-dos, questions"),
+        ("settings", "Settings"),
+        ("logs", "Activity log"),
+    ];
+    if s.watch_folder.is_some() {
+        keys.push(("watch", "Watch folder: new recordings are imported from here"));
+    }
+    keys.into_iter()
+        .filter_map(|(key, label)| {
+            let path = place_path(state, key)?;
+            let (mut bytes, files) = disk_use(&path);
+            if key == "brain" {
+                // SQLite keeps recent changes beside the file.
+                for ext in ["db-wal", "db-shm"] {
+                    bytes += disk_use(&path.with_extension(ext)).0;
+                }
+            }
+            let detail = match key {
+                "meetings" => format!("{meetings} meeting{}", if meetings == 1 { "" } else { "s" }),
+                "models" | "logs" | "watch" | "data" | "search" => format!("{files} file{}", if files == 1 { "" } else { "s" }),
+                _ => String::new(),
+            };
+            let file = matches!(key, "speech" | "diarizer" | "brain" | "settings");
+            Some(Place { key: key.into(), label: label.into(), exists: path.exists(), path: path.to_string_lossy().into_owned(), bytes, detail, file })
+        })
+        .collect()
+}
+
+/// Every place Mahdar keeps something, with sizes. Async: sizes walk the folders.
+#[tauri::command]
+async fn storage_info(app: AppHandle) -> CmdResult<Vec<Place>> {
+    tauri::async_runtime::spawn_blocking(move || places(&app.state::<AppState>())).await.map_err(err)
+}
+
+/// Show a place in File Explorer: a folder opened, a file selected in its folder.
+#[tauri::command]
+fn open_place(state: State<AppState>, key: String) -> CmdResult<()> {
+    let p = place_path(&state, &key).ok_or_else(|| format!("unknown place {key:?}"))?;
+    if p.is_file() {
+        std::process::Command::new("explorer").arg("/select,").arg(&p).spawn().map_err(err)?;
+    } else if p.is_dir() {
+        std::process::Command::new("explorer").arg(&p).spawn().map_err(err)?;
+    } else if let Some(dir) = p.parent().filter(|d| d.is_dir()) {
+        // Not there (yet): show where it would be.
+        std::process::Command::new("explorer").arg(dir).spawn().map_err(err)?;
+    } else {
+        return Err(format!("{} doesn't exist yet", p.display()));
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct ModelFile {
+    path: String,
+    bytes: u64,
+}
+
+/// Speech model files to pick from: the GGUFs in the models folder (not the speaker model),
+/// plus the one in use wherever it is.
+#[tauri::command]
+fn speech_models(state: State<AppState>) -> Vec<ModelFile> {
+    let s = state.store.load_settings();
+    let mut out: Vec<ModelFile> = std::fs::read_dir(state.store.root().join("models"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")))
+        .filter(|p| p.file_name().is_some_and(|n| n != mahdar_core::DIARIZER_FILE && !n.to_string_lossy().to_lowercase().starts_with("diar")))
+        .map(|p| ModelFile { bytes: disk_use(&p).0, path: p.to_string_lossy().into_owned() })
+        .collect();
+    if !out.iter().any(|m| m.path == s.model_path) {
+        out.push(ModelFile { bytes: disk_use(Path::new(&s.model_path)).0, path: s.model_path });
+    }
+    out.sort_by_key(|m| m.path.to_lowercase());
+    out
+}
+
+/// The models a local OpenAI-compatible server offers (FastFlowLM, Ollama…). Errors when nothing answers.
+#[tauri::command]
+async fn local_models(base_url: String) -> CmdResult<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(move || -> CmdResult<Vec<String>> {
+        let url = format!("{}/models", base_url.trim().trim_end_matches('/'));
+        let v: serde_json::Value = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .map_err(err)?
+            .get(&url)
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.text())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .ok_or_else(|| format!("nothing answers at {}", base_url.trim()))?;
+        let mut ids: Vec<String> = v["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
+    })
+    .await
+    .map_err(err)?
+}
+
 // ---------- Mahdar Remote (phone) ----------
 
 fn new_token() -> String {
@@ -823,7 +993,16 @@ pub(crate) fn import_path(app: &AppHandle, p: &Path) -> CmdResult<String> {
     } else {
         stem
     };
-    let m = new_meeting(&state, title, p.display().to_string())?;
+    let mut m = new_meeting(&state, title, p.display().to_string())?;
+    // Dated by the file, as a join is: a recording imported later (watch folder, a phone's voice
+    // memo) goes on the day it was made, in the calendar and the list.
+    if let Ok(t) = std::fs::metadata(p).and_then(|x| x.modified()) {
+        let t: chrono::DateTime<Local> = t.into();
+        if t < m.created && chrono::Datelike::year(&t) >= 2000 {
+            m.created = t;
+            state.store.save_meeting(&m).map_err(err)?;
+        }
+    }
     let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     log::info(
         "import",
@@ -1296,13 +1475,15 @@ struct RecordingLevel {
     /// Whether the laptop's sound is recorded too, and its level 0..1.
     laptop: audio::Laptop,
     laptop_level: f32,
+    /// The microphone hears the laptop's speakers: headphones would give a cleaner recording.
+    echo: bool,
 }
 
 #[tauri::command]
 fn recording_level(state: State<AppState>) -> Option<RecordingLevel> {
     state.recorder.lock().unwrap().as_ref().map(|(r, _)| {
         let (laptop, laptop_level) = r.laptop();
-        RecordingLevel { level: r.level(), seconds: r.seconds(), gaps: r.gaps(), paused: r.is_paused(), laptop, laptop_level }
+        RecordingLevel { level: r.level(), seconds: r.seconds(), gaps: r.gaps(), paused: r.is_paused(), laptop, laptop_level, echo: r.speakers_echo() }
     })
 }
 
@@ -1670,6 +1851,16 @@ pub fn run() {
             brain::brain_entity,
             brain::brain_ask,
             brain::brain_asks,
+            brain::todo_list,
+            brain::todo_add,
+            brain::todo_edit,
+            brain::todo_done,
+            brain::todo_remove,
+            brain::brain_brief,
+            storage_info,
+            open_place,
+            speech_models,
+            local_models,
             brain::brain_thread,
             brain::brain_delete_thread,
             open_log_folder,

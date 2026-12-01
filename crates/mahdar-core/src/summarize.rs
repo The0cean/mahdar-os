@@ -136,6 +136,12 @@ structure, order and headings, and my wording where it is clear. Under each of m
 says about it: numbers, names, who said what, decisions, with timestamps like [12:34]. Answer the points I marked \
 as missed or unclear. Then add a short **Also discussed** section with anything important my notes leave out. \
 If there are no notes, write concise notes from the transcript instead."),
+        t("followup", "Follow-up email", "Write the follow-up email I send to the participants after this meeting, \
+ready to paste into Outlook. First line: \"Subject: …\" (short and specific). Then a greeting, one or two sentences on \
+what the meeting was for and where it landed, **Decisions** as bullets, **Action items** as bullets (\"action: owner, \
+due date\", leaving out what wasn't stated), and the next step or next meeting if one was set. Plain and professional; \
+no filler, no praise, no sign-off beyond \"Best regards\". Use names only where the transcript gives them; never invent \
+anyone's name, title or email address."),
     ]
 }
 
@@ -150,7 +156,8 @@ fn notes_block(notes: &str) -> String {
          filled out with detail from the transcript. A time in a note (like [08:12], @8, 8:30 or min 8) points to that \
          moment in the recording; use the transcript around it. Where a note says I missed something or marks it \
          unclear (?), fill it in from the transcript at that time. If a note disagrees with the transcript, follow the \
-         transcript and point out the difference briefly. The notes may be terse, misspelled or in another language.\n\
+         transcript and point out the difference briefly. A note with a star (★) marks a moment I flagged as important \
+         while it happened: give it weight in the output. The notes may be terse, misspelled or in another language.\n\
          <my_notes>\n{n}\n</my_notes>"
     )
 }

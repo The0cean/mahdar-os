@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use mahdar_brain::{ask, embed, tags, text, AskRow, Brain, Doc, EntityPage, EntityRow, Filter};
+use mahdar_brain::{ask, embed, tags, text, AskRow, Brain, Brief, Doc, EntityPage, EntityRow, Filter, Todo};
 use mahdar_core::log;
 use mahdar_core::store::{Meeting, Status};
 use serde::{Deserialize, Serialize};
@@ -147,7 +147,7 @@ fn index_meeting(app: &AppHandle, id: &str) -> anyhow::Result<bool> {
     log::info("brain", format!("indexed “{}”: {} passages in {:.1} s", m.title, passages.len(), t0.elapsed().as_secs_f64()));
 
     let settings = state.store.load_settings();
-    let prompt = tags::prompt(&m.title, &m.created.format("%d %b %Y").to_string(), &m.transcript_text(), &settings.glossary, &brain.entities_all()?);
+    let prompt = tags::prompt(&m.title, &m.created.format("%A %d %b %Y").to_string(), &m.transcript_text(), &settings.glossary, &brain.entities_all()?);
     let what = format!("Brain tags for “{}”", m.title);
     let tagged = crate::write_with(app, &settings.brain_engine(), "brain-tag", &what, &prompt, false)
         .map_err(anyhow::Error::msg)
@@ -368,7 +368,12 @@ fn ask_inner(app: &AppHandle, b: &AskBody, job: &str) -> CmdResult<AskRow> {
     );
     let engine = app.state::<crate::AppState>().store.load_settings().brain_engine();
     let today = chrono::Local::now().format("%Y-%m-%d (%A)").to_string();
-    let (reply, provider) = crate::write_with(app, &engine, job, &what, &ask::prompt(q, &hits, &history, &today), false)?;
+    // Open to-dos go along, so "what do I still owe Sara?" knows what was ticked off.
+    let todos = brain.todos().unwrap_or_else(|e| {
+        log::warn("brain", format!("to-dos left out of the question: {e:#}"));
+        Vec::new()
+    });
+    let (reply, provider) = crate::write_with(app, &engine, job, &what, &ask::prompt(q, &hits, &todos, &history, &today), false)?;
     if reply.trim().is_empty() {
         log::warn("brain", format!("{provider} returned an empty answer"));
         return Err(format!("{provider} returned an empty answer: ask again"));
@@ -450,6 +455,36 @@ pub fn forget(app: &AppHandle, id: &str) {
     }
 }
 
+// ---------- to-do list ----------
+
+/// Every to-do (open first). See [`mahdar_brain::todos`].
+pub fn todos(app: &AppHandle) -> CmdResult<Vec<Todo>> {
+    db(app).and_then(|b| b.todos()).map_err(err)
+}
+
+/// A change to the to-do list, then tell every window.
+fn todo_change<T>(app: &AppHandle, f: impl FnOnce(&Brain) -> anyhow::Result<T>) -> CmdResult<T> {
+    let out = db(app).and_then(|b| f(&b)).map_err(err)?;
+    let _ = app.emit("todos-updated", ());
+    Ok(out)
+}
+
+pub fn add_todo(app: &AppHandle, text: &str, owner: &str, due_date: &str) -> CmdResult<Todo> {
+    todo_change(app, |b| b.add_todo(text, owner, due_date))
+}
+
+pub fn edit_todo(app: &AppHandle, id: i64, text: &str, owner: &str, due_date: &str) -> CmdResult<Todo> {
+    todo_change(app, |b| b.edit_todo(id, text, owner, due_date))
+}
+
+pub fn set_todo_done(app: &AppHandle, id: i64, done: bool) -> CmdResult<Todo> {
+    todo_change(app, |b| b.set_todo_done(id, done))
+}
+
+pub fn remove_todo(app: &AppHandle, id: i64) -> CmdResult<()> {
+    todo_change(app, |b| b.remove_todo(id))
+}
+
 // ---------- Tauri commands ----------
 
 #[tauri::command]
@@ -490,4 +525,36 @@ pub fn brain_delete_thread(app: AppHandle, thread: i64) -> CmdResult<()> {
 #[tauri::command]
 pub fn brain_asks(app: AppHandle) -> CmdResult<Vec<AskRow>> {
     asks(&app)
+}
+
+#[tauri::command]
+pub fn todo_list(app: AppHandle) -> CmdResult<Vec<Todo>> {
+    todos(&app)
+}
+
+#[tauri::command]
+pub fn todo_add(app: AppHandle, text: String, owner: String, due_date: String) -> CmdResult<Todo> {
+    add_todo(&app, &text, &owner, &due_date)
+}
+
+#[tauri::command]
+pub fn todo_edit(app: AppHandle, id: i64, text: String, owner: String, due_date: String) -> CmdResult<Todo> {
+    edit_todo(&app, id, &text, &owner, &due_date)
+}
+
+#[tauri::command]
+pub fn todo_done(app: AppHandle, id: i64, done: bool) -> CmdResult<Todo> {
+    set_todo_done(&app, id, done)
+}
+
+#[tauri::command]
+pub fn todo_remove(app: AppHandle, id: i64) -> CmdResult<()> {
+    remove_todo(&app, id)
+}
+
+/// "Since last time" for a meeting called `title`: earlier related meetings and their open
+/// to-dos. `exclude`: the meeting being recorded. Empty when the Brain knows nothing yet.
+#[tauri::command]
+pub fn brain_brief(app: AppHandle, title: String, exclude: Option<String>) -> CmdResult<Brief> {
+    db(&app).and_then(|b| b.brief(&title, exclude.as_deref())).map_err(err)
 }
