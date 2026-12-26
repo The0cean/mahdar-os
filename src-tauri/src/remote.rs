@@ -312,12 +312,7 @@ struct TextBody {
 
 async fn chunk_text(State(ctx): State<Ctx>, Path((id, i)): Path<(String, usize)>, Json(b): Json<TextBody>) -> ApiResult<bool> {
     let st = state(&ctx);
-    let mut m = st.store.load_meeting(&id).map_err(bad)?;
-    let c = m.chunks.get_mut(i).ok_or_else(|| bad("no such line"))?;
-    c.text = b.text.trim().to_string();
-    c.edited = true;
-    c.flag.clear();
-    st.store.save_meeting(&m).map_err(bad)?;
+    crate::edit_line(&st.store, &id, i, &b.text).map_err(bad)?;
     let _ = ctx.app.emit("meeting-updated", id);
     Ok(Json(true))
 }
@@ -333,18 +328,14 @@ async fn chunk_speaker(
     Json(b): Json<ChunkSpeakerBody>,
 ) -> ApiResult<bool> {
     let st = state(&ctx);
-    let mut m = st.store.load_meeting(&id).map_err(bad)?;
-    m.chunks.get_mut(i).ok_or_else(|| bad("no such line"))?.speaker = b.speaker;
-    st.store.save_meeting(&m).map_err(bad)?;
+    crate::set_line_speaker(&st.store, &id, i, b.speaker).map_err(bad)?;
     let _ = ctx.app.emit("meeting-updated", id);
     Ok(Json(true))
 }
 
 async fn delete_output(State(ctx): State<Ctx>, Path((id, oid)): Path<(String, String)>) -> ApiResult<bool> {
     let st = state(&ctx);
-    let mut m = st.store.load_meeting(&id).map_err(bad)?;
-    m.outputs.retain(|o| o.id != oid);
-    st.store.save_meeting(&m).map_err(bad)?;
+    st.store.edit_meeting(&id, |m| Ok(m.outputs.retain(|o| o.id != oid))).map_err(bad)?;
     let _ = ctx.app.emit("meeting-updated", id);
     Ok(Json(true))
 }
@@ -443,9 +434,7 @@ struct RenameBody {
 
 async fn rename(State(ctx): State<Ctx>, Path(id): Path<String>, Json(b): Json<RenameBody>) -> ApiResult<bool> {
     let st = state(&ctx);
-    let mut m = st.store.load_meeting(&id).map_err(bad)?;
-    m.title = b.title.trim().to_string();
-    st.store.save_meeting(&m).map_err(bad)?;
+    st.store.edit_meeting(&id, |m| Ok(m.title = b.title.trim().to_string())).map_err(bad)?;
     let _ = ctx.app.emit("meeting-updated", id);
     Ok(Json(true))
 }
@@ -458,13 +447,7 @@ struct SpeakerBody {
 
 async fn speaker(State(ctx): State<Ctx>, Path(id): Path<String>, Json(b): Json<SpeakerBody>) -> ApiResult<bool> {
     let st = state(&ctx);
-    let mut m = st.store.load_meeting(&id).map_err(bad)?;
-    if b.name.trim().is_empty() {
-        m.speakers.remove(&b.speaker);
-    } else {
-        m.speakers.insert(b.speaker, b.name.trim().to_string());
-    }
-    st.store.save_meeting(&m).map_err(bad)?;
+    crate::name_speaker(&st.store, &id, b.speaker, &b.name).map_err(bad)?;
     Ok(Json(true))
 }
 
@@ -496,7 +479,7 @@ async fn upload(State(ctx): State<Ctx>, Query(q): Query<UploadQuery>, headers: H
         })
         .unwrap();
     let st = state(&ctx);
-    let dir: PathBuf = st.store.root().join("uploads");
+    let dir: PathBuf = st.store.uploads_dir();
     std::fs::create_dir_all(&dir).map_err(bad)?;
     let stem = q.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| {
         format!("Phone recording {}", chrono::Local::now().format("%d %b %Y %H-%M"))
@@ -508,10 +491,7 @@ async fn upload(State(ctx): State<Ctx>, Query(q): Query<UploadQuery>, headers: H
     // Title: the one typed on the phone, else "Phone recording 11 Oct 2026 21:00" (not the file name).
     let title = q.title.filter(|t| !t.trim().is_empty()).map(|t| t.trim().to_string())
         .unwrap_or_else(|| format!("Phone recording {}", chrono::Local::now().format("%d %b %Y %H:%M")));
-    if let Ok(mut m) = st.store.load_meeting(&id) {
-        m.title = title;
-        let _ = st.store.save_meeting(&m);
-    }
+    let _ = st.store.edit_meeting(&id, |m| Ok(m.title = title));
     let _ = ctx.app.emit("watch-imported", (id.clone(), format!("from phone: {name}")));
     Ok(Json(id))
 }

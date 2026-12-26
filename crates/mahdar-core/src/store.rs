@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Local};
@@ -396,12 +397,14 @@ fn settings_field_by_field(defaults: Settings, file: &serde_json::Value) -> Sett
 
 pub struct Store {
     root: PathBuf,
+    /// One lock per meeting being changed (see [`Store::edit_meeting`]).
+    edits: Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl Store {
     pub fn new(root: PathBuf) -> Result<Self> {
         fs::create_dir_all(root.join("meetings"))?;
-        Ok(Store { root })
+        Ok(Store { root, edits: Default::default() })
     }
 
     pub fn root(&self) -> &Path {
@@ -418,8 +421,6 @@ impl Store {
         self.meeting_dir(id).join("audio.wav")
     }
 
-    /// The microphone recording as it is written (see `audio::read_spool`); removed once
-    /// `audio.wav` is saved.
     /// The audio as it was before the first trim.
     pub fn original_audio_path(&self, id: &str) -> PathBuf {
         self.meeting_dir(id).join("audio-original.wav")
@@ -430,6 +431,25 @@ impl Store {
         self.meeting_dir(id).join("trim-backup.json")
     }
 
+    /// The meeting as it was just before RESTORE ORIGINAL, in case something in it is missed.
+    pub fn before_restore_path(&self, id: &str) -> PathBuf {
+        self.meeting_dir(id).join("before-restore.json")
+    }
+
+    /// Where recordings sent from the phone are saved before they are imported.
+    pub fn uploads_dir(&self) -> PathBuf {
+        self.root.join("uploads")
+    }
+
+    /// The phone's original recording this meeting was made from, if it came from the phone. Only
+    /// a file directly in the uploads folder counts: an imported file of the user's own never does.
+    fn upload_of(&self, m: &Meeting) -> Option<PathBuf> {
+        let p = PathBuf::from(&m.source);
+        (p.parent() == Some(self.uploads_dir().as_path()) && p.file_name().is_some()).then_some(p)
+    }
+
+    /// The microphone recording as it is written (see `audio::read_spool`); removed once
+    /// `audio.wav` is saved.
     pub fn recording_path(&self, id: &str) -> PathBuf {
         self.meeting_dir(id).join("recording.wav")
     }
@@ -439,6 +459,25 @@ impl Store {
         let dir = self.meeting_dir(&m.id);
         fs::create_dir_all(&dir)?;
         write_atomic(&dir.join("meeting.json"), &serde_json::to_vec_pretty(m)?)
+    }
+
+    fn edit_lock(&self, id: &str) -> Arc<Mutex<()>> {
+        self.edits.lock().unwrap_or_else(|e| e.into_inner()).entry(id.to_string()).or_default().clone()
+    }
+
+    /// Change a saved meeting: load it, apply `change`, save it, with no other change to the same
+    /// meeting in between. Loading and saving separately can lose work: notes saved while a
+    /// transcription finishes would put back the meeting without its transcript. Keep `change`
+    /// short, and don't edit or delete the same meeting inside it (it would wait for itself).
+    /// Nothing is saved when `change` fails.
+    pub fn edit_meeting<T>(&self, id: &str, change: impl FnOnce(&mut Meeting) -> Result<T>) -> Result<T> {
+        check_id(id)?;
+        let lock = self.edit_lock(id);
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = self.load_meeting(id)?;
+        let out = change(&mut m)?;
+        self.save_meeting(&m)?;
+        Ok(out)
     }
 
     pub fn load_meeting(&self, id: &str) -> Result<Meeting> {
@@ -468,8 +507,21 @@ impl Store {
         Ok(out)
     }
 
+    /// Delete a meeting and everything recorded for it, including the original the phone sent
+    /// (kept outside the meeting's folder). If that one can't be deleted, nothing is, so a
+    /// recording is never left behind unnoticed.
     pub fn delete_meeting(&self, id: &str) -> Result<()> {
         check_id(id)?;
+        let lock = self.edit_lock(id);
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(upload) = self.load_meeting(id).ok().and_then(|m| self.upload_of(&m)) {
+            match fs::remove_file(&upload) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(e).context("could not delete the recording the phone sent (it may still be in use: try again in a moment)");
+                }
+                _ => {}
+            }
+        }
         let dir = self.meeting_dir(id);
         if dir.exists() {
             fs::remove_dir_all(dir)?;
@@ -596,6 +648,73 @@ mod tests {
         assert_eq!(store.list_meetings().unwrap().len(), 1);
         store.delete_meeting(real).unwrap();
         assert!(store.list_meetings().unwrap().is_empty() && store.root().join("meetings").is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn edits_at_the_same_time_all_stay() {
+        let root = temp_root();
+        let store = Store::new(root.clone()).unwrap();
+        let id = "20261125-103000-1a2b3c";
+        let mut m = meeting(id);
+        m.status = Status::Transcribing;
+        store.save_meeting(&m).unwrap();
+        // Notes are typed while the transcription finishes and the phone renames speakers.
+        std::thread::scope(|s| {
+            s.spawn(|| (0..25).for_each(|i| store.edit_meeting(id, |m| Ok(m.notes = format!("note {i}"))).unwrap()));
+            s.spawn(|| (0..25).for_each(|i| store.edit_meeting(id, |m| Ok(m.speakers.insert(i, format!("S{i}")))).map(|_| ()).unwrap()));
+            s.spawn(|| {
+                store
+                    .edit_meeting(id, |m| {
+                        m.chunks.push(Chunk { start_s: 0.0, end_s: 1.0, text: "hi".into(), flag: String::new(), speaker: None, edited: false });
+                        m.status = Status::Ready;
+                        Ok(())
+                    })
+                    .unwrap()
+            });
+        });
+        let m = store.load_meeting(id).unwrap();
+        assert_eq!((m.notes.as_str(), m.speakers.len(), m.chunks.len(), m.status), ("note 24", 25, 1, Status::Ready));
+        // A change that fails saves nothing.
+        assert!(store.edit_meeting(id, |m| -> Result<()> { m.notes.clear(); anyhow::bail!("no") }).is_err());
+        assert_eq!(store.load_meeting(id).unwrap().notes, "note 24");
+        // A deleted meeting doesn't come back.
+        store.delete_meeting(id).unwrap();
+        assert!(store.edit_meeting(id, |_| Ok(())).is_err() && !store.meeting_dir(id).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deleting_a_meeting_deletes_what_the_phone_sent() {
+        let root = temp_root();
+        let store = Store::new(root.join("data")).unwrap();
+        fs::create_dir_all(store.uploads_dir()).unwrap();
+        let (sent, other, mine) = (store.uploads_dir().join("a.m4a"), store.uploads_dir().join("b.m4a"), root.join("mine.m4a"));
+        for p in [&sent, &other, &mine] {
+            fs::write(p, "audio").unwrap();
+        }
+        let add = |id: &str, source: String| {
+            let mut m = meeting(id);
+            m.source = source;
+            store.save_meeting(&m).unwrap();
+        };
+        add("phone", sent.display().to_string());
+        add("import", mine.display().to_string());
+        add("sneaky", store.uploads_dir().join("..").join("..").join("mine.m4a").display().to_string());
+        add("mic", "microphone".into());
+        for id in ["phone", "import", "sneaky", "mic"] {
+            store.delete_meeting(id).unwrap();
+            assert!(!store.meeting_dir(id).exists());
+        }
+        assert!(!sent.exists(), "the phone's original goes with its meeting");
+        assert!(other.exists() && mine.exists(), "other uploads and the user's own files stay");
+        // The original is already gone: the meeting can still be deleted.
+        add("phone", sent.display().to_string());
+        store.delete_meeting("phone").unwrap();
+        // It can't be deleted (here: not a file): say so, and keep the meeting.
+        fs::create_dir_all(sent.join("x")).unwrap();
+        add("phone", sent.display().to_string());
+        assert!(store.delete_meeting("phone").is_err() && store.load_meeting("phone").is_ok());
         fs::remove_dir_all(root).unwrap();
     }
 

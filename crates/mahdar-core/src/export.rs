@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use docx_rs::{
-    AlignmentType, BorderType, Docx, LineSpacing, Paragraph, Run, RunFonts, Shading, SpecialIndentType, Table,
+    BorderType, Docx, LineSpacing, Paragraph, Run, RunFonts, Shading, SpecialIndentType, Table,
     TableBorder, TableBorderPosition, TableBorders, TableCell, TableRow, WidthType,
 };
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -41,47 +41,114 @@ fn script_counts(s: &str) -> (usize, usize) {
     })
 }
 
-/// Paragraph under construction. Mostly-Arabic paragraphs are right-aligned.
+/// Marks a run as right-to-left. docx-rs has no setting for it, so [`pack`] turns this style
+/// name into Word's `<w:rtl/>`.
+const RTL: &str = "MahdarRtl";
+
+/// Whether a paragraph reads right to left: mostly Arabic, or it starts in Arabic and has a fair
+/// share of it ("موافقة على Project Diamond").
+fn reads_rtl(text: &str) -> bool {
+    let (arabic, latin) = script_counts(text);
+    let starts = text.chars().find(|c| is_arabic(*c) || c.is_ascii_alphabetic()).is_some_and(is_arabic);
+    arabic > latin || (starts && arabic * 2 >= latin)
+}
+
+/// A right-to-left paragraph's text in pieces, each with whether it is right-to-left. English
+/// words and numbers stay together with what is between them ("CarPlay", "40k (Q1)", "3.5%");
+/// everything else, punctuation included, goes with the Arabic.
+fn pieces(text: &str) -> Vec<(bool, &str)> {
+    let ltr = |c: char| c.is_alphanumeric() && !is_arabic(c);
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(ltr) {
+        let arabic = rest[start..].find(is_arabic).map_or(rest.len(), |i| start + i);
+        let last = rest[start..arabic].rfind(ltr).map_or(start, |i| start + i);
+        let mut end = last + rest[last..].chars().next().map_or(0, char::len_utf8);
+        // A bracket opened inside closes inside; "%" stays with its number.
+        while let Some(c) = rest[end..arabic].chars().next() {
+            let open = match c {
+                ')' => '(',
+                ']' => '[',
+                '%' => '%',
+                _ => break,
+            };
+            let inside = &rest[start..end];
+            if c != '%' && inside.matches(open).count() <= inside.matches(c).count() {
+                break;
+            }
+            end += c.len_utf8();
+        }
+        if start > 0 {
+            out.push((true, &rest[..start]));
+        }
+        out.push((false, &rest[start..end]));
+        rest = &rest[end..];
+    }
+    if !rest.is_empty() {
+        out.push((true, rest));
+    }
+    out
+}
+
+/// Text with one look, before its direction is known.
+struct Piece {
+    text: String,
+    bold: bool,
+    italic: bool,
+    size: usize,
+    color: Option<&'static str>,
+}
+
+/// Paragraph under construction. Arabic paragraphs are written right to left.
 #[derive(Default)]
 struct Para {
-    runs: Vec<Run>,
-    arabic: usize,
-    latin: usize,
+    runs: Vec<Piece>,
     indent: Option<i32>,
 }
 
 impl Para {
     fn push(&mut self, text: &str, bold: bool, italic: bool, size: usize) {
-        let (a, l) = script_counts(text);
-        self.arabic += a;
-        self.latin += l;
-        self.runs.push(run(text, bold, italic, size));
+        self.runs.push(Piece { text: text.into(), bold, italic, size, color: None });
     }
     fn build(self) -> Paragraph {
         let mut p = Paragraph::new().line_spacing(LineSpacing::new().after(80));
-        if self.arabic > self.latin {
-            p = p.align(AlignmentType::Right);
+        let rtl = reads_rtl(&self.runs.iter().map(|r| r.text.as_str()).collect::<String>());
+        if rtl {
+            // No alignment: in a right-to-left paragraph the default is the right-hand side.
+            p.property = p.property.bidi(true);
         }
         if let Some(ind) = self.indent {
             p = p.indent(Some(ind), Some(SpecialIndentType::Hanging(240)), None, None);
         }
-        for r in self.runs {
-            p = p.add_run(r);
+        for r in &self.runs {
+            for (is_rtl, text) in if rtl { pieces(&r.text) } else { vec![(false, r.text.as_str())] } {
+                let mut w = run(text, r.bold, r.italic, r.size);
+                if let Some(c) = r.color {
+                    w = w.color(c);
+                }
+                p = p.add_run(if is_rtl { w.style(RTL) } else { w });
+            }
         }
         p
     }
 }
 
 fn header(title: &str, subtitle: &str) -> Docx {
+    let line = |text: &str, bold: bool, size: usize, color: Option<&'static str>| {
+        Para { runs: vec![Piece { text: text.into(), bold, italic: false, size, color }], indent: None }.build()
+    };
     Docx::new()
-        .add_paragraph(Paragraph::new().add_run(run(title, true, false, 32)))
-        .add_paragraph(Paragraph::new().add_run(run(subtitle, false, false, 18).color("666666")))
+        .add_paragraph(line(title, true, 32, None))
+        .add_paragraph(line(subtitle, false, 18, Some("666666")))
         .add_paragraph(Paragraph::new())
 }
 
 fn pack(doc: Docx) -> Result<Vec<u8>> {
     let mut buf = std::io::Cursor::new(Vec::new());
-    doc.build().pack(&mut buf)?;
+    let mut parts = doc.build();
+    let xml = String::from_utf8(std::mem::take(&mut parts.document))?;
+    parts.document = xml.replace(&format!("<w:rStyle w:val=\"{RTL}\" />"), "<w:rtl />").into_bytes();
+    parts.pack(&mut buf)?;
     Ok(buf.into_inner())
 }
 
@@ -231,4 +298,49 @@ pub fn transcript_to_docx(title: &str, subtitle: &str, lines: &[(String, String,
         rows.push(TableRow::new(cells));
     }
     pack(header(title, subtitle).add_table(Table::new(rows).set_grid(widths).set_borders(borders())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn xml(docx: &[u8]) -> String {
+        use std::io::Read;
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(docx)).unwrap();
+        let mut s = String::new();
+        z.by_name("word/document.xml").unwrap().read_to_string(&mut s).unwrap();
+        s
+    }
+
+    #[test]
+    fn mixed_lines_split_by_direction() {
+        let show = |s: &str| pieces(s).into_iter().map(|(rtl, t)| if rtl { format!("<{t}>") } else { t.to_string() }).collect::<String>();
+        assert_eq!(show("اعتماد ميزانية CarPlay بقيمة 40k (Q1)."), "<اعتماد ميزانية >CarPlay< بقيمة >40k (Q1)<.>");
+        assert_eq!(show("نمو 3.5% (Arab Bank) اليوم"), "<نمو >3.5% (Arab Bank)< اليوم>");
+        assert_eq!(show("موافقة"), "<موافقة>");
+        assert_eq!(show("Q1"), "Q1");
+        for s in ["اعتماد ميزانية CarPlay بقيمة 40k (Q1).", "[12:34] سارة: OK) م", "", "é ة é"] {
+            assert_eq!(pieces(s).iter().map(|p| p.1).collect::<String>(), s, "nothing is lost");
+        }
+    }
+
+    #[test]
+    fn direction_of_a_paragraph() {
+        assert!(reads_rtl("اعتماد ميزانية CarPlay") && reads_rtl("موافقة على Project Diamond."));
+        assert!(reads_rtl("CarPlay: اعتماد الميزانية الجديدة"));
+        assert!(!reads_rtl("Approve the budget") && !reads_rtl("") && !reads_rtl("12:34"));
+        assert!(!reads_rtl("سارة will send the revised pricing to the bank"));
+    }
+
+    #[test]
+    fn arabic_paragraphs_are_right_to_left_in_word() {
+        let x = xml(&markdown_to_docx("اجتماع التسعير", "Minutes", "- اعتماد ميزانية CarPlay بقيمة 40k (Q1).\n\nSend the report.").unwrap());
+        // The title and the bullet, not the subtitle, the empty line or the English paragraph.
+        assert_eq!(x.matches("<w:bidi />").count(), 2, "{x}");
+        assert!(x.contains("<w:rtl />") && !x.contains(RTL), "{x}");
+        assert!(x.contains(">40k (Q1)<") && x.contains(">CarPlay<") && x.contains(">Send the report.<"), "{x}");
+        // English only: nothing changes.
+        let x = xml(&transcript_to_docx("Board", "Transcript", &[("00:00".into(), "Sara".into(), "We go ahead".into())]).unwrap());
+        assert!(!x.contains("bidi") && !x.contains("rtl"), "{x}");
+    }
 }

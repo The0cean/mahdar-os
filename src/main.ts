@@ -958,7 +958,7 @@ async function startRecording() {
   $("rec-overlay").classList.remove("hidden");
   $("rec-notes").focus();
   recTimer = window.setInterval(async () => {
-    const r = await invoke<{ level: number; seconds: number; gaps: Gap[]; paused: boolean; laptop: "off" | "on" | "unavailable"; laptop_level: number; echo: boolean } | null>("recording_level");
+    const r = await invoke<{ level: number; seconds: number; gaps: Gap[]; paused: boolean; laptop: "off" | "on" | "unavailable"; laptop_level: number; echo: boolean; failed: string | null } | null>("recording_level");
     if (!r) return;
     recElapsed = r.seconds;
     $("rec-time").textContent = ts(r.seconds);
@@ -968,10 +968,15 @@ async function startRecording() {
     $("rec-echo").classList.toggle("hidden", !r.echo || r.laptop !== "on" || r.paused);
     $("rec-laptop-level").style.width = `${Math.min(100, Math.sqrt(r.laptop_level) * 100)}%`;
     if (r.paused !== recPaused) showPaused(r.paused);
+    // Recording ended by itself (disk full): say so at once, or an hour of talk is lost unnoticed.
+    const failed = r.failed ? `recording stopped at ${ts(r.seconds)}: ${r.failed}. What was recorded before is kept` : "";
+    $("rec-failed").textContent = failed ? `⚠ ${failed}. Press ${$("btn-stop").textContent?.trim() || "STOP"}, then start a new recording.` : "";
+    $("rec-failed").classList.toggle("hidden", !failed || stealth);
+    if (failed && !stealth) $("rec-heading").textContent = "■ Recording stopped";
     $("rec-gaps").innerHTML = r.gaps.filter((g) => (g.kind ?? "lost") === "lost").map((g) => `⚠ ${gapText(g)} at ${ts(g.at_s)}. Recording continued.`).join("<br>");
     recHealth = {
       paused: r.paused,
-      now: r.laptop === "unavailable" && !r.paused ? ["the laptop's sound can't be recorded right now: microphone only (Mahdar keeps trying)"] : [],
+      now: failed ? [failed] : r.laptop === "unavailable" && !r.paused ? ["the laptop's sound can't be recorded right now: microphone only (Mahdar keeps trying)"] : [],
       past: r.gaps.filter((g) => (g.kind ?? "lost") === "lost").map((g) => `${gapText(g)} at ${ts(g.at_s)}; recording continued`),
     };
     if (stealth) renderQuiet();
@@ -1995,7 +2000,7 @@ function wireTrim() {
   };
   $("tr-restore").onclick = async () => {
     const m = current;
-    if (!m || !(await askDialog(`Put back the original recording of “${m.title}” (${ts(m.duration_s + (m.trimmed_s ?? 0))}) and its transcript as it was before trimming?`, { title: "Restore original", kind: "warning", okLabel: "RESTORE", cancelLabel: "Cancel" }))) return;
+    if (!m || !(await askDialog(`Put back the original recording of “${m.title}” (${ts(m.duration_s + (m.trimmed_s ?? 0))}) and its transcript as it was before trimming? A transcript made after trimming is kept, without the parts that were cut (RE-TRANSCRIBE adds them).`, { title: "Restore original", kind: "warning", okLabel: "RESTORE", cancelLabel: "Cancel" }))) return;
     closeTrim();
     const a = audio();
     a.removeAttribute("src");
@@ -2524,7 +2529,7 @@ async function init() {
     if (!current || !(await askDialog(`Delete "${current.title}" and its recording?`, { kind: "warning" }))) return;
     audio().pause();
     audio().removeAttribute("src");
-    await invoke("delete_meeting", { id: current.id });
+    try { await invoke("delete_meeting", { id: current.id }); } catch (e) { loadAudio(); return toast(String(e), true); }
     closeMeeting();
   };
   $("btn-retranscribe").onclick = async () => {
