@@ -515,6 +515,20 @@ pub struct Recorder {
     /// [`Laptop`] as 0 / 1 / 2.
     laptop: Arc<std::sync::atomic::AtomicU8>,
     echo: Arc<std::sync::atomic::AtomicBool>,
+    /// Why recording stopped by itself, if it did.
+    failed: Failure,
+}
+
+/// Why a thread ended early; empty while all is well.
+type Failure = Arc<Mutex<Option<String>>>;
+
+/// Run the recorder's work, leaving the reason in `failure` if it ends in an error or a panic.
+fn watched(failure: &Failure, work: impl FnOnce() -> Result<()>) -> Result<()> {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| Err(anyhow!("the recorder crashed")));
+    if let Err(e) = &r {
+        *failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!("{e:#}"));
+    }
+    r
 }
 
 enum Cmd {
@@ -545,8 +559,10 @@ impl Recorder {
         let echo = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let echo_w = echo.clone();
         let spool = spool.to_path_buf();
+        let failed = Failure::default();
+        let failed_w = failed.clone();
 
-        let thread = std::thread::spawn(move || -> Result<()> {
+        let work = move || -> Result<()> {
             let opened = open_mic(&cap).and_then(|(stream, rate)| Ok((stream, rate, Spool::create(&spool, rate)?)));
             let (stream, mut mic_rate, mut file) = match opened {
                 Ok(x) => {
@@ -628,7 +644,10 @@ impl Recorder {
                         }
                         mix_in(&mut samples, &mut sys_pending, (LAPTOP_SLACK_S * file.rate as f64) as usize);
                     }
-                    file.push(&samples)?;
+                    if let Err(e) = file.push(&samples) {
+                        crate::log::error("record", format!("recording stopped at {}: could not write to the disk: {e:#}", crate::store::fmt_ts(written as f64 / file.rate as f64)));
+                        return Err(e.context("could not write the recording to the disk (is it full?)"));
+                    }
                     written += samples.len();
                     seconds_w.store((written as f64 / file.rate as f64).to_bits(), Relaxed);
                 }
@@ -721,10 +740,17 @@ impl Recorder {
                     }
                 }
             }
-        });
+        };
+        let thread = std::thread::spawn(move || watched(&failed_w, work));
 
         ready_rx.recv().map_err(|_| anyhow!("recorder thread died"))??;
-        Ok(Recorder { cmd_tx, thread, level, seconds, gaps, paused, laptop_level, laptop, echo })
+        Ok(Recorder { cmd_tx, thread, level, seconds, gaps, paused, laptop_level, laptop, echo, failed })
+    }
+
+    /// Why recording stopped by itself (e.g. the disk is full); None while it is running. What
+    /// was written before stays in the spool.
+    pub fn failure(&self) -> Option<String> {
+        self.failed.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// The microphone hears the laptop's speakers (see [`EchoMeter`]): headphones would help.
@@ -795,6 +821,26 @@ fn resample_linear(input: &[f32], from: usize, to: usize) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recorder_that_stops_by_itself_says_why() {
+        let f = Failure::default();
+        assert!(watched(&f, || Ok(())).is_ok() && f.lock().unwrap().is_none());
+        assert!(watched(&f, || Err(anyhow!("no space left").context("could not write the recording"))).is_err());
+        assert_eq!(f.lock().unwrap().as_deref(), Some("could not write the recording: no space left"));
+        let f = Failure::default();
+        assert!(watched(&f, || panic!("boom")).is_err());
+        assert_eq!(f.lock().unwrap().as_deref(), Some("the recorder crashed"));
+    }
+
+    /// /dev/full refuses every write, as a full disk does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_disk_is_an_error() {
+        let r = Spool::create(Path::new("/dev/full"), 16_000).and_then(|mut s| s.push(&vec![0.1; 16_000 * SPOOL_CHECKPOINT_S]));
+        assert!(format!("{:#}", r.unwrap_err()).to_lowercase().contains("space"));
+    }
+
 
     #[test]
     fn laptop_sound_is_mixed_at_the_microphones_pace() {

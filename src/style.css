@@ -446,7 +446,7 @@ mark { background: var(--accent); color: #fff; padding: 0 2px; }
 .t-empty .go-btn { display: block; width: auto; margin: 14px auto 8px; padding: 10px 32px; }
 .t-empty .t-hint { display: block; }
 #rec-gaps:empty { display: none; }
-#rec-gaps { margin: 0 0 12px; }
+#rec-gaps, #rec-failed { margin: 0 0 12px; }
 
 /* ── To-do ── */
 #v-todo { overflow-y: auto; }

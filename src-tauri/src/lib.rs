@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+use anyhow::Context;
 use chrono::Local;
 use mahdar_core::audio::{self, Recorder};
 use mahdar_core::{join, log, trim};
@@ -411,6 +412,7 @@ fn place_path(state: &AppState, key: &str) -> Option<PathBuf> {
     Some(match key {
         "data" => root.to_path_buf(),
         "meetings" => root.join("meetings"),
+        "uploads" => state.store.uploads_dir(),
         "models" => root.join("models"),
         "speech" => PathBuf::from(&s.model_path),
         "diarizer" => PathBuf::from(&s.diarizer_path),
@@ -432,6 +434,7 @@ fn places(state: &AppState) -> Vec<Place> {
     let mut keys: Vec<(&str, &str)> = vec![
         ("data", "All of Mahdar's data"),
         ("meetings", "Meetings: audio, transcripts, notes, outputs, chats"),
+        ("uploads", "Phone recordings as they were sent: deleted with their meeting"),
         ("models", "Models folder: speech, speakers, Brain search"),
         ("speech", "Speech model in use"),
         ("diarizer", "Speaker model"),
@@ -455,7 +458,7 @@ fn places(state: &AppState) -> Vec<Place> {
             }
             let detail = match key {
                 "meetings" => format!("{meetings} meeting{}", if meetings == 1 { "" } else { "s" }),
-                "models" | "logs" | "watch" | "data" | "search" => format!("{files} file{}", if files == 1 { "" } else { "s" }),
+                "uploads" | "models" | "logs" | "watch" | "data" | "search" => format!("{files} file{}", if files == 1 { "" } else { "s" }),
                 _ => String::new(),
             };
             let file = matches!(key, "speech" | "diarizer" | "brain" | "settings");
@@ -674,9 +677,7 @@ fn get_meeting(state: State<AppState>, id: String) -> CmdResult<Meeting> {
 
 #[tauri::command]
 fn rename_meeting(state: State<AppState>, id: String, title: String) -> CmdResult<()> {
-    let mut m = state.store.load_meeting(&id).map_err(err)?;
-    m.title = title.trim().to_string();
-    state.store.save_meeting(&m).map_err(err)
+    state.store.edit_meeting(&id, |m| Ok(m.title = title.trim().to_string())).map_err(err)
 }
 
 #[tauri::command]
@@ -857,24 +858,28 @@ fn spawn_transcription(app: AppHandle, id: String, input: Input, transcribe: boo
             std::thread::spawn(move || {
                 let _ = audio::phone_copy(&wav);
             });
-            let mut m = state.store.load_meeting(&id)?;
-            m.duration_s = pcm.len() as f64 / audio::SAMPLE_RATE as f64;
-            if let Some((gaps, notes)) = joined {
-                m.gaps = gaps;
-                if !notes.is_empty() {
-                    m.notes = notes;
+            let m = state.store.edit_meeting(&id, |m| {
+                m.duration_s = pcm.len() as f64 / audio::SAMPLE_RATE as f64;
+                if let Some((gaps, notes)) = joined {
+                    m.gaps = gaps;
+                    if !notes.is_empty() {
+                        m.notes = notes;
+                    }
                 }
-            }
-            if !transcribe {
-                m.status = Status::Recorded;
-            }
-            state.store.save_meeting(&m)?;
+                if !transcribe {
+                    m.status = Status::Recorded;
+                }
+                Ok(m.clone())
+            })?;
             let _ = app.emit("meeting-audio", id.clone());
             if let Input::Join(parts) = &input {
                 // Everything the parts held (audio, notes, gaps) is in the joined meeting now.
                 for pid in parts.iter().filter_map(|p| p.from.as_deref()) {
                     if busy(&state, pid).is_none() {
-                        let _ = state.store.delete_meeting(pid);
+                        if let Err(e) = state.store.delete_meeting(pid) {
+                            log::warn("record", format!("a joined part is still in the Library: {e:#}"));
+                            continue;
+                        }
                         brain::forget(&app, pid);
                         let _ = app.emit("meeting-updated", pid.to_string());
                     }
@@ -904,11 +909,6 @@ fn spawn_transcription(app: AppHandle, id: String, input: Input, transcribe: boo
             })?;
             drop(guard);
 
-            // Re-load: the title may have been edited meanwhile.
-            let mut m = state.store.load_meeting(&id)?;
-            if !chunks.iter().any(|c| c.speaker.is_some()) {
-                m.speakers.clear();
-            }
             let unclear = chunks.iter().filter(|c| !c.flag.is_empty()).count();
             log::info(
                 "transcribe",
@@ -921,21 +921,27 @@ fn spawn_transcription(app: AppHandle, id: String, input: Input, transcribe: boo
                     if chunks.iter().any(|c| c.speaker.is_some()) { " · with speakers" } else { "" }
                 ),
             );
-            m.chunks = chunks;
-            m.transcribe_secs = Some(secs);
-            m.status = Status::Ready;
-            state.store.save_meeting(&m)?;
+            // Into the meeting as it is now: its title or notes may have been edited meanwhile.
+            state.store.edit_meeting(&id, |m| {
+                if !chunks.iter().any(|c| c.speaker.is_some()) {
+                    m.speakers.clear();
+                }
+                m.chunks = chunks;
+                m.transcribe_secs = Some(secs);
+                m.status = Status::Ready;
+                Ok(())
+            })?;
             Ok(true)
         };
         let transcribed = match run() {
             Ok(t) => t,
             Err(e) => {
                 log::error("transcribe", format!("failed \u{201c}{title}\u{201d}: {e:#}"));
-                if let Ok(mut m) = state.store.load_meeting(&id) {
+                let _ = state.store.edit_meeting(&id, |m| {
                     m.status = Status::Failed;
                     m.error = Some(format!("{e:#}"));
-                    let _ = state.store.save_meeting(&m);
-                }
+                    Ok(())
+                });
                 false
             }
         };
@@ -1090,16 +1096,18 @@ fn retranscribe(app: AppHandle, id: String) -> CmdResult<()> {
 pub(crate) fn start_retranscribe(app: AppHandle, id: String) -> CmdResult<()> {
     let input = {
         let state = app.state::<AppState>();
-        let mut m = state.store.load_meeting(&id).map_err(err)?;
-        if m.status == Status::Recording {
-            return Err("this meeting is still recording".into());
-        }
-        let input = Input::of_meeting(&state.store, &m);
-        m.status = Status::Transcribing;
-        m.error = None;
-        m.language = state.store.load_settings().language;
-        state.store.save_meeting(&m).map_err(err)?;
-        input
+        let language = state.store.load_settings().language;
+        state
+            .store
+            .edit_meeting(&id, |m| {
+                anyhow::ensure!(m.status != Status::Recording, "this meeting is still recording");
+                let input = Input::of_meeting(&state.store, m);
+                m.status = Status::Transcribing;
+                m.error = None;
+                m.language = language;
+                Ok(input)
+            })
+            .map_err(err)?
     };
     spawn_transcription(app, id, input, true);
     Ok(())
@@ -1132,15 +1140,16 @@ pub(crate) fn start_retry(app: AppHandle, id: String, indices: Option<Vec<usize>
             let mut m = state.store.load_meeting(&id)?;
             let fixed = mahdar_core::retry_chunks(guard.as_mut().unwrap(), &pcm, &mut m.chunks, &indices, &m.language, emit)?;
             drop(guard);
-            // Merge into a fresh copy so a rename or new output made meanwhile isn't lost.
-            let mut latest = state.store.load_meeting(&id)?;
-            for &i in &indices {
-                if let (Some(dst), Some(src)) = (latest.chunks.get_mut(i), m.chunks.get(i)) {
-                    dst.text = src.text.clone();
-                    dst.flag = src.flag.clone();
+            // Merge into the meeting as it is now, so a rename or new output made meanwhile isn't lost.
+            state.store.edit_meeting(&id, |latest| {
+                for &i in &indices {
+                    if let (Some(dst), Some(src)) = (latest.chunks.get_mut(i), m.chunks.get(i)) {
+                        dst.text = src.text.clone();
+                        dst.flag = src.flag.clone();
+                    }
                 }
-            }
-            state.store.save_meeting(&latest)?;
+                Ok(())
+            })?;
             Ok(fixed)
         };
         let msg = match run() {
@@ -1159,32 +1168,48 @@ pub(crate) fn start_retry(app: AppHandle, id: String, indices: Option<Vec<usize>
 
 #[tauri::command]
 fn update_chunk(state: State<AppState>, id: String, index: usize, text: String) -> CmdResult<()> {
-    let mut m = state.store.load_meeting(&id).map_err(err)?;
-    let c = m.chunks.get_mut(index).ok_or("no such line")?;
-    c.text = text.trim().to_string();
-    c.edited = true;
-    c.flag.clear();
-    state.store.save_meeting(&m).map_err(err)
+    edit_line(&state.store, &id, index, &text).map_err(err)
 }
 
 #[tauri::command]
 fn set_speaker_name(state: State<AppState>, id: String, speaker: u32, name: String) -> CmdResult<()> {
-    let mut m = state.store.load_meeting(&id).map_err(err)?;
-    let name = name.trim();
-    if name.is_empty() {
-        m.speakers.remove(&speaker);
-    } else {
-        m.speakers.insert(speaker, name.to_string());
-    }
-    state.store.save_meeting(&m).map_err(err)
+    name_speaker(&state.store, &id, speaker, &name).map_err(err)
 }
 
 /// Change the speaker of one line (fixes a wrong label).
 #[tauri::command]
 fn set_chunk_speaker(state: State<AppState>, id: String, index: usize, speaker: Option<u32>) -> CmdResult<()> {
-    let mut m = state.store.load_meeting(&id).map_err(err)?;
-    m.chunks.get_mut(index).ok_or("no such line")?.speaker = speaker;
-    state.store.save_meeting(&m).map_err(err)
+    set_line_speaker(&state.store, &id, index, speaker).map_err(err)
+}
+
+// The same edits come from the window and from the phone.
+
+pub(crate) fn edit_line(store: &Store, id: &str, index: usize, text: &str) -> anyhow::Result<()> {
+    store.edit_meeting(id, |m| {
+        let c = m.chunks.get_mut(index).context("no such line")?;
+        c.text = text.trim().to_string();
+        c.edited = true;
+        c.flag.clear();
+        Ok(())
+    })
+}
+
+/// Name a speaker; an empty name goes back to "Speaker n".
+pub(crate) fn name_speaker(store: &Store, id: &str, speaker: u32, name: &str) -> anyhow::Result<()> {
+    store.edit_meeting(id, |m| {
+        match name.trim() {
+            "" => m.speakers.remove(&speaker),
+            name => m.speakers.insert(speaker, name.to_string()),
+        };
+        Ok(())
+    })
+}
+
+pub(crate) fn set_line_speaker(store: &Store, id: &str, index: usize, speaker: Option<u32>) -> anyhow::Result<()> {
+    store.edit_meeting(id, |m| {
+        m.chunks.get_mut(index).context("no such line")?.speaker = speaker;
+        Ok(())
+    })
 }
 
 /// Export an output, or the transcript when `output_id` is None, as .docx.
@@ -1326,10 +1351,8 @@ pub(crate) fn do_generate(app: &AppHandle, id: &str, template_id: &str) -> CmdRe
             created: Local::now(),
             text,
         };
-        // Re-load: the meeting may have changed while the model was writing.
-        let mut m = state.store.load_meeting(&id).map_err(err)?;
-        m.outputs.insert(0, out.clone());
-        state.store.save_meeting(&m).map_err(err)?;
+        // Into the meeting as it is now: it may have changed while the model was writing.
+        state.store.edit_meeting(&id, |m| Ok(m.outputs.insert(0, out.clone()))).map_err(err)?;
         let _ = app.emit("meeting-updated", id.clone());
         Ok(out)
     }
@@ -1337,9 +1360,7 @@ pub(crate) fn do_generate(app: &AppHandle, id: &str, template_id: &str) -> CmdRe
 
 #[tauri::command]
 fn delete_output(state: State<AppState>, id: String, output_id: String) -> CmdResult<()> {
-    let mut m = state.store.load_meeting(&id).map_err(err)?;
-    m.outputs.retain(|o| o.id != output_id);
-    state.store.save_meeting(&m).map_err(err)
+    state.store.edit_meeting(&id, |m| Ok(m.outputs.retain(|o| o.id != output_id))).map_err(err)
 }
 
 #[tauri::command]
@@ -1365,31 +1386,21 @@ pub(crate) fn do_ask(app: &AppHandle, id: &str, question: &str) -> CmdResult<Cha
         let (text, provider) = write_with_provider(&app, &id, &what, &prompt, true)?;
         let q = ChatMsg { role: "user".into(), text: question.trim().into(), created: Local::now(), provider: String::new() };
         let a = ChatMsg { role: "assistant".into(), text, created: Local::now(), provider };
-        let mut m = state.store.load_meeting(&id).map_err(err)?;
-        m.chat.push(q);
-        m.chat.push(a.clone());
-        state.store.save_meeting(&m).map_err(err)?;
+        state.store.edit_meeting(&id, |m| Ok(m.chat.extend([q, a.clone()]))).map_err(err)?;
         Ok(a)
     }
 }
 
 #[tauri::command]
 fn clear_chat(state: State<AppState>, id: String) -> CmdResult<()> {
-    let mut m = state.store.load_meeting(&id).map_err(err)?;
-    m.chat.clear();
-    state.store.save_meeting(&m).map_err(err)
+    state.store.edit_meeting(&id, |m| Ok(m.chat.clear())).map_err(err)
 }
 
 // ---------- notes ----------
 
 #[tauri::command]
 fn save_notes(state: State<AppState>, id: String, notes: String) -> CmdResult<()> {
-    let mut m = state.store.load_meeting(&id).map_err(err)?;
-    if m.notes != notes {
-        m.notes = notes;
-        state.store.save_meeting(&m).map_err(err)?;
-    }
-    Ok(())
+    state.store.edit_meeting(&id, |m| Ok(m.notes = notes)).map_err(err)
 }
 
 #[tauri::command]
@@ -1435,11 +1446,7 @@ fn start_recording(app: AppHandle, state: State<AppState>, title: Option<String>
     // Gaps (laptop asleep, microphone lost) go into the meeting as they happen, so a crash keeps them too.
     let (h, gid) = (app.clone(), m.id.clone());
     let on_gap = move |g: &audio::Gap| {
-        let store = &h.state::<AppState>().store;
-        if let Ok(mut m) = store.load_meeting(&gid) {
-            m.gaps.push(g.clone());
-            let _ = store.save_meeting(&m);
-        }
+        let _ = h.state::<AppState>().store.edit_meeting(&gid, |m| Ok(m.gaps.push(g.clone())));
     };
     let with_laptop = state.store.load_settings().record_laptop;
     match Recorder::start(&state.store.recording_path(&m.id), with_laptop, on_gap) {
@@ -1477,13 +1484,15 @@ struct RecordingLevel {
     laptop_level: f32,
     /// The microphone hears the laptop's speakers: headphones would give a cleaner recording.
     echo: bool,
+    /// Why recording stopped by itself (e.g. the disk is full); None while it is running.
+    failed: Option<String>,
 }
 
 #[tauri::command]
 fn recording_level(state: State<AppState>) -> Option<RecordingLevel> {
     state.recorder.lock().unwrap().as_ref().map(|(r, _)| {
         let (laptop, laptop_level) = r.laptop();
-        RecordingLevel { level: r.level(), seconds: r.seconds(), gaps: r.gaps(), paused: r.is_paused(), laptop, laptop_level, echo: r.speakers_echo() }
+        RecordingLevel { level: r.level(), seconds: r.seconds(), gaps: r.gaps(), paused: r.is_paused(), laptop, laptop_level, echo: r.speakers_echo(), failed: r.failure() }
     })
 }
 
@@ -1501,12 +1510,8 @@ fn set_archived(state: State<AppState>, ids: Vec<String>, archived: bool) -> Cmd
     }
     let mut changed = 0;
     for id in &ids {
-        let mut m = state.store.load_meeting(id).map_err(err)?;
-        if m.archived != archived {
-            m.archived = archived;
-            state.store.save_meeting(&m).map_err(err)?;
-            changed += 1;
-        }
+        let was = state.store.edit_meeting(id, |m| Ok(std::mem::replace(&mut m.archived, archived))).map_err(err)?;
+        changed += usize::from(was != archived);
     }
     log::info("library", format!("{} {changed} meeting{}", if archived { "archived" } else { "unarchived" }, if changed == 1 { "" } else { "s" }));
     Ok(changed)
@@ -1534,7 +1539,6 @@ async fn trim_meeting(app: AppHandle, id: String, cuts: Vec<(f64, f64)>) -> CmdR
         if let Some(why) = busy(&state, &id) {
             return Err(format!("this meeting {why}"));
         }
-        let mut m = state.store.load_meeting(&id).map_err(err)?;
         let wav = state.store.audio_path(&id);
         let pcm = audio::read_wav(&wav).map_err(|e| format!("no audio to trim: {e:#}"))?;
         let duration = pcm.len() as f64 / audio::SAMPLE_RATE as f64;
@@ -1547,26 +1551,36 @@ async fn trim_meeting(app: AppHandle, id: String, cuts: Vec<(f64, f64)>) -> CmdR
             return Err("that would cut the whole recording".into());
         }
         let (original, backup_path) = (state.store.original_audio_path(&id), state.store.trim_backup_path(&id));
-        let mut backup = match std::fs::read(&backup_path) {
-            Ok(b) => serde_json::from_slice::<trim::Backup>(&b).map_err(err)?,
+        let kept = match std::fs::read(&backup_path) {
+            Ok(b) => Some(serde_json::from_slice::<trim::Backup>(&b).map_err(err)?),
             Err(_) => {
-                // First trim: keep the original audio and what the meeting had.
+                // First trim: keep the original audio (and, below, what the meeting had).
                 std::fs::copy(&wav, &original).map_err(err)?;
-                trim::Backup::of(&m)
+                None
             }
         };
-        m.duration_s = duration;
-        trim::apply(&mut m, &cuts);
-        backup.notes_after = m.notes.clone();
-        std::fs::write(&backup_path, serde_json::to_vec(&backup).map_err(err)?).map_err(err)?;
         // Write next to it, then swap, so a failure leaves the old audio in place.
         let next = wav.with_file_name("audio.trimmed.wav");
         audio::write_wav(&next, &trim::pcm(&pcm, audio::SAMPLE_RATE, &cuts)).map_err(err)?;
-        replace_file(&next, &wav).map_err(|e| {
-            let _ = std::fs::remove_file(&next);
-            format!("could not replace the audio: {e}")
-        })?;
-        state.store.save_meeting(&m).map_err(err)?;
+        // The slow part is done: cut the meeting as it is now, so notes or a title saved
+        // meanwhile (from the phone) stay.
+        let m = state
+            .store
+            .edit_meeting(&id, |m| {
+                let mut backup = kept.unwrap_or_else(|| trim::Backup::of(m));
+                backup.take_new_transcript(m);
+                backup.add_trim(&cuts);
+                m.duration_s = duration;
+                trim::apply(m, &cuts);
+                backup.notes_after = m.notes.clone();
+                mahdar_core::store::write_atomic(&backup_path, &serde_json::to_vec(&backup)?)?;
+                replace_file(&next, &wav).context("could not replace the audio")?;
+                Ok(m.clone())
+            })
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&next);
+                err(e)
+            })?;
         log::info("trim", format!("\u{201c}{}\u{201d}: cut {} in {} part{} \u{2192} {}", m.title, fmt_ts(removed), cuts.len(), if cuts.len() == 1 { "" } else { "s" }, fmt_ts(m.duration_s)));
         refresh_phone_copy(&wav);
         let _ = app.emit("meeting-audio", id.clone());
@@ -1578,7 +1592,7 @@ async fn trim_meeting(app: AppHandle, id: String, cuts: Vec<(f64, f64)>) -> CmdR
 }
 
 /// Undo every trim: the original audio, transcript and gaps come back (and the notes, unless
-/// they were edited since).
+/// they were edited since). A transcript made after the trim is kept, moved to the original's times.
 #[tauri::command]
 async fn restore_original(app: AppHandle, id: String) -> CmdResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -1593,10 +1607,15 @@ async fn restore_original(app: AppHandle, id: String) -> CmdResult<()> {
         if !original.is_file() {
             return Err("the original audio is missing".into());
         }
-        replace_file(&original, &wav).map_err(|e| format!("could not put the original back: {e}"))?;
-        let mut m = state.store.load_meeting(&id).map_err(err)?;
-        backup.restore(&mut m);
-        state.store.save_meeting(&m).map_err(err)?;
+        let m = state
+            .store
+            .edit_meeting(&id, |m| {
+                mahdar_core::store::write_atomic(&state.store.before_restore_path(&id), &serde_json::to_vec_pretty(m)?)?;
+                replace_file(&original, &wav).context("could not put the original back")?;
+                backup.restore(m);
+                Ok(m.clone())
+            })
+            .map_err(err)?;
         let _ = std::fs::remove_file(&backup_path);
         log::info("trim", format!("\u{201c}{}\u{201d}: original restored ({})", m.title, fmt_ts(m.duration_s)));
         refresh_phone_copy(&wav);
@@ -1653,20 +1672,24 @@ fn stop_recording(app: AppHandle, state: State<AppState>, title: Option<String>,
     let (rec, id) = state.recorder.lock().unwrap().take().ok_or("not recording")?;
     state.stealth.store(false, Ordering::Relaxed);
     let stopped = rec.stop();
-    let mut m = state.store.load_meeting(&id).map_err(err)?;
-    if title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
-        m.title = recording_title(title);
-    }
-    if let Some(n) = notes.filter(|n| !n.trim().is_empty()) {
-        m.notes = n;
-    }
+    let m = state
+        .store
+        .edit_meeting(&id, |m| {
+            if title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                m.title = recording_title(title);
+            }
+            if let Some(n) = notes.filter(|n| !n.trim().is_empty()) {
+                m.notes = n;
+            }
+            m.status = Status::Transcribing;
+            Ok(m.clone())
+        })
+        .map_err(err)?;
     let spool = state.store.recording_path(&id);
     if let Err(e) = stopped {
         // The spool is still good up to its last checkpoint: transcribe what was saved.
         log::error("record", format!("\u{201c}{}\u{201d}: recorder failed: {e:#}", m.title));
     }
-    m.status = Status::Transcribing;
-    state.store.save_meeting(&m).map_err(err)?;
     log::info("record", format!("recorded {} \u{2192} \u{201c}{}\u{201d}", fmt_ts(audio::spool_seconds(&spool)), m.title));
     let transcribe = state.store.load_settings().auto_transcribe;
     spawn_transcription(app, id.clone(), Input::Spool(spool), transcribe);

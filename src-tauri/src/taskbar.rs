@@ -85,7 +85,7 @@ pub(crate) fn spawn(app: AppHandle) {
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let state = app.state::<AppState>();
-            let recording = state.recorder.lock().unwrap().as_ref().map(|(r, _)| (r.seconds(), r.is_paused()));
+            let recording = state.recorder.lock().unwrap().as_ref().filter(|(r, _)| r.failure().is_none()).map(|(r, _)| (r.seconds(), r.is_paused()));
             let stealth = state.stealth.load(std::sync::atomic::Ordering::Relaxed);
             let shown = {
                 let map = state.progress.lock().unwrap();

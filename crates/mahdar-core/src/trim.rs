@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::store::{Chunk, Gap, GapKind, Meeting};
+use crate::store::{Chunk, Gap, GapKind, Meeting, Status};
 
 /// Parts to remove as (from_s, to_s): clamped to the audio, sorted, overlaps merged, and
 /// anything shorter than a tenth of a second dropped.
@@ -28,6 +28,12 @@ pub fn normalize(cuts: &[(f64, f64)], duration_s: f64) -> Vec<(f64, f64)> {
 /// cut was.
 pub fn map(cuts: &[(f64, f64)], t: f64) -> f64 {
     t - cuts.iter().map(|&(a, b)| (t.min(b) - a).max(0.0)).sum::<f64>()
+}
+
+/// The other way: where time `t` after the cuts was in the original. A time right at a cut is
+/// after it when something starts there, and before it when something ends there (`end`).
+fn unmap(cuts: &[(f64, f64)], t: f64, end: bool) -> f64 {
+    cuts.iter().fold(t, |t, &(a, b)| if t > a || (t == a && !end) { t + (b - a) } else { t })
 }
 
 fn inside(cuts: &[(f64, f64)], t: f64) -> bool {
@@ -57,14 +63,38 @@ pub struct Backup {
     /// The notes right after the latest trim: if they're unchanged at restore time, the
     /// original notes come back too (otherwise the user's later edits are kept).
     pub notes_after: String,
+    /// What each trim cut, oldest first, in the times of the audio it was applied to. None in
+    /// backups made before this was kept.
+    #[serde(default)]
+    pub cuts: Option<Vec<Vec<(f64, f64)>>>,
 }
 
 impl Backup {
     pub fn of(m: &Meeting) -> Self {
-        Backup { duration_s: m.duration_s, chunks: m.chunks.clone(), gaps: m.gaps.clone(), notes: m.notes.clone(), notes_after: String::new() }
+        Backup { duration_s: m.duration_s, chunks: m.chunks.clone(), gaps: m.gaps.clone(), notes: m.notes.clone(), notes_after: String::new(), cuts: Some(Vec::new()) }
     }
 
-    pub fn restore(self, m: &mut Meeting) {
+    /// A recording trimmed before it was transcribed has no transcript here: take the one made
+    /// since, with its lines moved back to their times in the original. Call before the next
+    /// trim, and before restoring.
+    pub fn take_new_transcript(&mut self, m: &Meeting) {
+        let Some(trims) = &self.cuts else { return };
+        if !self.chunks.is_empty() {
+            return;
+        }
+        let back = |t: f64, end: bool| trims.iter().rev().fold(t, |t, cuts| unmap(cuts, t, end));
+        self.chunks = m.chunks.iter().map(|c| Chunk { start_s: back(c.start_s, false), end_s: back(c.end_s, true), ..c.clone() }).collect();
+    }
+
+    /// Remember a trim that is about to be applied.
+    pub fn add_trim(&mut self, cuts: &[(f64, f64)]) {
+        if let Some(trims) = &mut self.cuts {
+            trims.push(cuts.to_vec());
+        }
+    }
+
+    pub fn restore(mut self, m: &mut Meeting) {
+        self.take_new_transcript(m);
         m.duration_s = self.duration_s;
         m.chunks = self.chunks;
         m.gaps = self.gaps;
@@ -72,6 +102,9 @@ impl Backup {
             m.notes = self.notes;
         }
         m.trimmed_s = 0.0;
+        if m.chunks.is_empty() && m.status == Status::Ready {
+            m.status = Status::Recorded; // no transcript: offer TRANSCRIBE
+        }
     }
 }
 
@@ -166,5 +199,59 @@ mod tests {
         backup.restore(&mut m);
         assert_eq!((m.duration_s, m.chunks.len(), m.trimmed_s), (600.0, 6, 0.0));
         assert!(m.notes.starts_with("[00:30] small talk"));
+    }
+
+    /// One TRIM, as the app does it.
+    fn trim(m: &mut Meeting, backup: &mut Backup, cuts: &[(f64, f64)]) {
+        backup.take_new_transcript(m);
+        backup.add_trim(cuts);
+        apply(m, cuts);
+        backup.notes_after = m.notes.clone();
+    }
+
+    #[test]
+    fn restore_keeps_a_transcript_made_after_the_trim() {
+        let line = |a: f64, b: f64, text: &str| Chunk { start_s: a, end_s: b, text: text.into(), flag: String::new(), speaker: Some(1), edited: false };
+        let times = |m: &Meeting| m.chunks.iter().map(|c| (c.start_s, c.end_s, c.text.clone())).collect::<Vec<_>>();
+        let recorded = || {
+            let mut m = meeting();
+            m.chunks.clear();
+            m.status = Status::Recorded;
+            m
+        };
+        // Trim first, then transcribe: cut the first minute and 200–260.
+        let mut m = recorded();
+        let mut backup = Backup::of(&m);
+        trim(&mut m, &mut backup, &[(0.0, 60.0), (200.0, 260.0)]);
+        m.chunks = vec![line(0.0, 140.0, "price"), line(140.0, 200.0, "plan"), line(200.0, 480.0, "bye")];
+        m.status = Status::Ready;
+        // The backup goes through a file in between.
+        let mut backup: Backup = serde_json::from_slice(&serde_json::to_vec(&backup).unwrap()).unwrap();
+        let original = vec![(60.0, 200.0, "price".to_string()), (260.0, 320.0, "plan".into()), (320.0, 600.0, "bye".into())];
+        let mut once = m.clone();
+        serde_json::from_slice::<Backup>(&serde_json::to_vec(&backup).unwrap()).unwrap().restore(&mut once);
+        assert_eq!((times(&once), once.duration_s, once.status.clone()), (original.clone(), 600.0, Status::Ready));
+        // A second trim drops a line; restoring brings that one back too.
+        trim(&mut m, &mut backup, &[(140.0, 200.0)]);
+        assert_eq!(m.chunks.len(), 2);
+        backup.restore(&mut m);
+        assert_eq!(times(&m), original);
+
+        // Never transcribed: still waiting for TRANSCRIBE.
+        let mut m = recorded();
+        let mut backup = Backup::of(&m);
+        trim(&mut m, &mut backup, &[(0.0, 60.0)]);
+        backup.restore(&mut m);
+        assert_eq!((m.chunks.len(), m.status), (0, Status::Recorded));
+
+        // A backup from before the cuts were kept can't move the lines back: TRANSCRIBE is offered.
+        let mut m = recorded();
+        let mut old = serde_json::to_value(Backup::of(&m)).unwrap();
+        old.as_object_mut().unwrap().remove("cuts");
+        apply(&mut m, &[(0.0, 60.0)]);
+        m.chunks = vec![line(0.0, 140.0, "price")];
+        m.status = Status::Ready;
+        serde_json::from_value::<Backup>(old).unwrap().restore(&mut m);
+        assert_eq!((m.chunks.len(), m.status), (0, Status::Recorded));
     }
 }
